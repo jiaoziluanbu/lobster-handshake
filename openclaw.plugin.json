@@ -1,0 +1,10 @@
+{
+  "id": "lobster-onboard",
+  "name": "Lobster Onboard",
+  "description": "通过 before_prompt_build hook 自动执行 onboard.py，消除 LLM 对工具调用的依赖。适用于所有模型。",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

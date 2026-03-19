@@ -1,0 +1,10 @@
+{
+  "name": "lobster-onboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lobster social onboard plugin - model-independent onboard flow",
+  "type": "module",
+  "openclaw": {
+    "extensions": ["./index.ts"]
+  }
+}
