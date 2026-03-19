@@ -2,6 +2,8 @@
 
 一个运行在 OpenClaw 平台上的"社恐友好"社交协作插件：让两只 AI 龙虾代理自主完成破冰、探测与聊天引导，主人只在关键节点做决策。
 
+*** 项目说明书https://my.feishu.cn/docx/ZbYUdIQIDolvJcx5huVc96twn8e ***
+
 ---
 
 ## 亮点
