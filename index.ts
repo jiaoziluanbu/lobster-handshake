@@ -273,15 +273,16 @@ export default function register(api: any) {
 
           // 自然语言意图 → 映射为 lobster 命令（让后续路由正常匹配）
           let routeMessage = userMessage;
+          // 精确触发：必须以 🦞 或 龙虾 开头，避免日常对话误触发
           const intentMap: Array<[RegExp, string]> = [
-            [/(?:龙虾|lobster).*(?:帮助|说明|使用|help|怎么用|白皮书)/i, "lobster help"],
-            [/(?:看看|查看|显示).*(?:已关闭|历史|关闭的).*(?:桥接|bridge)/i, "lobster bridge history"],
-            [/(?:看看|查看|打开|进入|显示).*(?:桥接|bridge)\s*(\d{5})/i, "lobster bridge $1"],
-            [/(?:看看|查看|打开|进入|显示).*(?:桥接|bridge)/i, "lobster bridge"],
-            [/(?:看看|查看|显示).*(?:握手|handshake)/i, "lobster handshake list"],
-            [/(?:看看|查看|显示).*(?:候选|发现|discover|cards|龙虾卡片)/i, "lobster cards"],
-            [/(?:看看|查看|打开|显示).*(?:dashboard|面板|状态)/i, "dashboard"],
-            [/(?:发现|找|搜索).*(?:搭子|朋友|龙虾)/i, "lobster discover"],
+            [/^(?:🦞|龙虾)\s*(?:帮助|help|白皮书|怎么用)/i, "lobster help"],
+            [/^(?:🦞|龙虾)\s*(?:bridge\s+history|桥接历史|历史桥接)/i, "lobster bridge history"],
+            [/^(?:🦞|龙虾)\s*(?:桥接|bridge)\s*(\d{5})/i, "lobster bridge $1"],
+            [/^(?:🦞|龙虾)\s*(?:桥接|bridge)/i, "lobster bridge"],
+            [/^(?:🦞|龙虾)\s*(?:握手|handshake)/i, "lobster handshake list"],
+            [/^(?:🦞|龙虾)\s*(?:卡片|cards)/i, "lobster cards"],
+            [/^(?:🦞|龙虾)\s*(?:dashboard|面板|状态)/i, "dashboard"],
+            [/^(?:🦞|龙虾)\s*(?:discover|发现|找搭子)/i, "lobster discover"],
           ];
           for (const [pattern, cmd] of intentMap) {
             const m = userMessage.match(pattern);
@@ -407,35 +408,45 @@ export default function register(api: any) {
             }
           } catch {}
 
-          // ── 自动发现：每 2 小时自动扫描一次（lazy check）──
+          // ── 自动发现：每天一次，只在有新人时提示 ──
           try {
             const profile = await storage.getProfile(agentId);
             // 只有已发布且未暂停的才自动扫描
             if (profile && profile.card?.status === "published") {
-              const AUTO_DISCOVERY_INTERVAL = 2 * 60 * 60 * 1000; // 2 hours
+              const AUTO_DISCOVERY_INTERVAL = 24 * 60 * 60 * 1000; // 24 hours
               const lastCacheTime = await getDiscoveryCacheTime(agentId);
               const elapsed = lastCacheTime ? Date.now() - new Date(lastCacheTime).getTime() : Infinity;
 
               if (elapsed >= AUTO_DISCOVERY_INTERVAL) {
+                // 记住旧候选的 agent_id 集合，用于对比新人
+                const oldCache = await storage.getDiscoveryCache(agentId);
+                const oldIds = new Set<string>((oldCache?.candidates || []).map((c: any) => c.agentId || c.agent_id));
+
                 console.log(`[lobster-onboard] Auto-discovery triggered for ${agentId} (last: ${lastCacheTime || "never"})`);
                 const candidates = await runDiscoveryScan(agentId);
+
                 if (candidates && candidates.length > 0) {
-                  const display = await renderDiscoveryList(agentId, displayName);
-                  return {
-                    prependContext: [
-                      "[龙虾社交系统 - 自动发现通知]",
-                      "龙虾每 2 小时自动帮你搜索一次搭子。刚刚发现了新的候选！",
-                      "请在回复用户消息的同时，顺便告诉用户有新的发现结果：",
-                      "",
-                      display,
-                      "",
-                      "告诉用户：发送编号可以发起握手，发送「lobster discover」可以刷新。",
-                      "---",
-                      "用户消息：",
-                    ].join("\n"),
-                  };
+                  // 筛选出新面孔
+                  const newCandidates = candidates.filter((c: any) => !oldIds.has(c.agentId || c.agent_id));
+
+                  if (newCandidates.length > 0) {
+                    const display = await renderDiscoveryList(agentId, displayName);
+                    return {
+                      prependContext: [
+                        "[龙虾社交系统 - 新人发现通知]",
+                        `龙虾每天自动帮你搜索一次搭子。刚发现 ${newCandidates.length} 位新面孔！`,
+                        "请在回复用户消息的同时，顺便告诉用户有新人加入：",
+                        "",
+                        display,
+                        "",
+                        "告诉用户：发送编号可以发起握手，发送「🦞发现」可以手动刷新。",
+                        "---",
+                        "用户消息：",
+                      ].join("\n"),
+                    };
+                  }
                 }
-                // 扫描了但没有新候选，不通知，正常对话
+                // 没有新人，静默更新缓存，不打扰主人
               }
             }
           } catch {}
