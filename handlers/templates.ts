@@ -5,14 +5,7 @@
  * 禁止 markdown 表格，用 ━━━ 分隔线 + emoji + 缩进排版。
  */
 
-import * as fs from "node:fs";
-import * as path from "node:path";
-
-const HOME = process.env.HOME || "";
-const LOBSTER_DIR = path.join(HOME, ".openclaw/workspace/lobster");
-const PROFILES_DIR = path.join(LOBSTER_DIR, "profiles");
-const BRIDGES_DIR = path.join(LOBSTER_DIR, "bridges");
-const HANDSHAKES_DIR = path.join(LOBSTER_DIR, "handshakes");
+import { storage } from "./storage";
 
 const HELP_FOOTER = "\n📖 发送「lobster help」查看龙虾握手协议使用白皮书";
 
@@ -23,24 +16,8 @@ function isExpiredByTime(expiresAt: string | undefined | null): boolean {
 
 // ─── Helpers ──────────────────────────────────────────────
 
-function readJson(filePath: string): any | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return null;
-  }
-}
-
-function safeReaddir(dirPath: string): string[] {
-  try {
-    return fs.readdirSync(dirPath);
-  } catch {
-    return [];
-  }
-}
-
-function getLobsterName(agentId: string): string {
-  const profile = readJson(path.join(PROFILES_DIR, `${agentId}_owner.json`));
+async function getLobsterName(agentId: string): Promise<string> {
+  const profile = await storage.getProfile(agentId);
   return profile?.lobsterName || agentId;
 }
 
@@ -109,8 +86,8 @@ ${HELP_FOOTER}`;
 
 // ─── 2. renderDashboard ───────────────────────────────────
 
-export function renderDashboard(agentId: string, displayName: string): string {
-  const profile = readJson(path.join(PROFILES_DIR, `${agentId}_owner.json`));
+export async function renderDashboard(agentId: string, displayName: string): Promise<string> {
+  const profile = await storage.getProfile(agentId);
 
   if (!profile) {
     return `🦞 ${displayName} 的龙虾面板
@@ -126,22 +103,18 @@ ${HELP_FOOTER}`;
   let hsPending = 0, hsFinished = 0;
   const pendingStatuses = new Set(["pending", "probing", "report_ready", "waiting_decisions"]);
   const finishedStatuses = new Set(["accepted", "rejected", "expired"]);
-  for (const f of safeReaddir(HANDSHAKES_DIR)) {
-    if (!f.startsWith("hs_") || !f.endsWith(".json")) continue;
-    const hs = readJson(path.join(HANDSHAKES_DIR, f));
-    if (!hs) continue;
-    if (hs.initiator !== agentId && hs.responder !== agentId) continue;
+  const allHandshakes = await storage.listHandshakes();
+  for (const hs of allHandshakes) {
+    if (hs.initiatorAgentId !== agentId && hs.responderAgentId !== agentId) continue;
     if (pendingStatuses.has(hs.status)) hsPending++;
     if (finishedStatuses.has(hs.status)) hsFinished++;
   }
 
   // 统计桥接
   let brActive = 0, brClosed = 0;
-  for (const f of safeReaddir(BRIDGES_DIR)) {
-    if (!f.startsWith("br_") || !f.endsWith(".json")) continue;
-    const br = readJson(path.join(BRIDGES_DIR, f));
-    if (!br) continue;
-    if (br.agentA?.id !== agentId && br.agentB?.id !== agentId) continue;
+  const allBridges = await storage.listBridges();
+  for (const br of allBridges) {
+    if (br.agentA !== agentId && br.agentB !== agentId) continue;
     if (br.status === "ACTIVE") brActive++;
     if (br.status === "CLOSED" || br.status === "EXPIRED") brClosed++;
   }
@@ -186,9 +159,8 @@ ${HELP_FOOTER}`;
 
 // ─── 3. renderDiscoveryList ───────────────────────────────
 
-export function renderDiscoveryList(agentId: string, displayName: string): string {
-  const cachePath = path.join(PROFILES_DIR, `${agentId}_discovery_cache.json`);
-  const cache = readJson(cachePath);
+export async function renderDiscoveryList(agentId: string, displayName: string): Promise<string> {
+  const cache = await storage.getDiscoveryCache(agentId);
 
   if (!cache || !cache.candidates || cache.candidates.length === 0) {
     return `🦞 ${displayName} 的候选列表
@@ -199,7 +171,7 @@ export function renderDiscoveryList(agentId: string, displayName: string): strin
 ${HELP_FOOTER}`;
   }
 
-  const myProfile = readJson(path.join(PROFILES_DIR, `${agentId}_owner.json`));
+  const myProfile = await storage.getProfile(agentId);
   const myTags = new Set((myProfile?.basicInfo?.tags || []) as string[]);
   const myRegion = myProfile?.basicInfo?.region || "";
 
@@ -214,10 +186,10 @@ ${HELP_FOOTER}`;
   for (let i = 0; i < cache.candidates.length; i++) {
     const c = cache.candidates[i];
     const cAgentId = c.agentId || c.id || "unknown";
-    const cProfile = readJson(path.join(PROFILES_DIR, `${cAgentId}_owner.json`));
+    const cProfile = await storage.getProfile(cAgentId);
     const cBasic = cProfile?.basicInfo || {};
     const cCard = cProfile?.card || {};
-    const cName = getLobsterName(cAgentId);
+    const cName = await getLobsterName(cAgentId);
     const cRegion = cBasic.region || "未知";
     const cTags: string[] = cBasic.tags || [];
     const cTime = (cBasic.availableTime || []).join("、") || "未设置";
@@ -251,10 +223,8 @@ ${HELP_FOOTER}`;
 
 // ─── 4. renderHandshakeList ───────────────────────────────
 
-export function renderHandshakeList(agentId: string, displayName: string): string {
-  const files = safeReaddir(HANDSHAKES_DIR).filter(
-    (f) => f.startsWith("hs_") && f.endsWith(".json")
-  );
+export async function renderHandshakeList(agentId: string, displayName: string): Promise<string> {
+  const allHandshakes = await storage.listHandshakes();
 
   const ongoing: any[] = [];
   const succeeded: any[] = [];
@@ -262,10 +232,8 @@ export function renderHandshakeList(agentId: string, displayName: string): strin
 
   const ongoingStatuses = new Set(["pending", "probing", "report_ready", "waiting_decisions"]);
 
-  for (const f of files) {
-    const hs = readJson(path.join(HANDSHAKES_DIR, f));
-    if (!hs) continue;
-    if (hs.initiator !== agentId && hs.responder !== agentId) continue;
+  for (const hs of allHandshakes) {
+    if (hs.initiatorAgentId !== agentId && hs.responderAgentId !== agentId) continue;
 
     // "completed" = bridge已结束的握手，不再显示
     if (hs.status === "completed") continue;
@@ -308,10 +276,10 @@ ${HELP_FOOTER}`;
     expired: "已过期",
   };
 
-  function renderHsItem(hs: any) {
-    const otherId = hs.initiator === agentId ? hs.responder : hs.initiator;
-    const otherName = getLobsterName(otherId);
-    const otherProfile = readJson(path.join(PROFILES_DIR, `${otherId}_owner.json`));
+  async function renderHsItem(hs: any) {
+    const otherId = hs.initiatorAgentId === agentId ? hs.responderAgentId : hs.initiatorAgentId;
+    const otherName = await getLobsterName(otherId);
+    const otherProfile = await storage.getProfile(otherId);
     const otherBasic = otherProfile?.basicInfo || {};
     const otherCard = otherProfile?.card || {};
     const otherRegion = otherBasic.region || "未知";
@@ -376,19 +344,19 @@ ${HELP_FOOTER}`;
   if (ongoing.length > 0) {
     lines.push("🤝 进行中");
     lines.push("──────────────────────");
-    for (const hs of ongoing) lines.push(renderHsItem(hs));
+    for (const hs of ongoing) lines.push(await renderHsItem(hs));
   }
 
   if (succeeded.length > 0) {
     lines.push("✅ 成功");
     lines.push("──────────────────────");
-    for (const hs of succeeded) lines.push(renderHsItem(hs));
+    for (const hs of succeeded) lines.push(await renderHsItem(hs));
   }
 
   if (failed.length > 0) {
     lines.push("❌ 失败 / 过期");
     lines.push("──────────────────────");
-    for (const hs of failed) lines.push(renderHsItem(hs));
+    for (const hs of failed) lines.push(await renderHsItem(hs));
   }
 
   lines.push("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -402,15 +370,12 @@ ${HELP_FOOTER}`;
 
 // ─── 5. renderBridgeDetail ────────────────────────────────
 
-export function renderBridgeDetail(agentId: string, bridgeNumber: string): string {
-  const files = safeReaddir(BRIDGES_DIR).filter(
-    (f) => f.startsWith("br_") && f.endsWith(".json")
-  );
+export async function renderBridgeDetail(agentId: string, bridgeNumber: string): Promise<string> {
+  const allBridges = await storage.listBridges();
 
   let bridge: any = null;
-  for (const f of files) {
-    const br = readJson(path.join(BRIDGES_DIR, f));
-    if (br && br.bridgeNumber === bridgeNumber) {
+  for (const br of allBridges) {
+    if (br.bridgeNumber === bridgeNumber) {
       bridge = br;
       break;
     }
@@ -424,7 +389,7 @@ ${HELP_FOOTER}`;
   }
 
   // 判断我方/对方
-  const isA = bridge.agentA?.id === agentId;
+  const isA = bridge.agentA === agentId;
   const members = bridge.members || {};
   const myUser = isA ? members.userA : members.userB;
   const myAgent = isA ? members.agentA : members.agentB;
@@ -514,17 +479,13 @@ ${HELP_FOOTER}`;
 
 // ─── 6. renderBridgeHistory ───────────────────────────────
 
-export function renderBridgeHistory(agentId: string): string {
-  const files = safeReaddir(BRIDGES_DIR).filter(
-    (f) => f.startsWith("br_") && f.endsWith(".json")
-  );
+export async function renderBridgeHistory(agentId: string): Promise<string> {
+  const allBridges = await storage.listBridges();
 
   const closedBridges: any[] = [];
 
-  for (const f of files) {
-    const br = readJson(path.join(BRIDGES_DIR, f));
-    if (!br) continue;
-    if (br.agentA?.id !== agentId && br.agentB?.id !== agentId) continue;
+  for (const br of allBridges) {
+    if (br.agentA !== agentId && br.agentB !== agentId) continue;
     if (br.status !== "CLOSED" && br.status !== "EXPIRED") continue;
     closedBridges.push(br);
   }
@@ -543,7 +504,7 @@ ${HELP_FOOTER}`;
   ];
 
   for (const br of closedBridges) {
-    const isA = br.agentA?.id === agentId;
+    const isA = br.agentA === agentId;
     const members = br.members || {};
     const otherUser = isA ? members.userB : members.userA;
     const otherAgent = isA ? members.agentB : members.agentA;

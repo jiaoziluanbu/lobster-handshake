@@ -4,3 +4,5 @@ dist/
 *.cjs
 *.map
 .DS_Store
+.env.supabase
+.supabase-auth.json

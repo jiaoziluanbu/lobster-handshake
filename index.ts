@@ -13,15 +13,16 @@ import { routeCliCommand } from "./handlers/cli";
 import { routeDiscoveryCommand, checkHandshakeState, handleCandidateSelection, runDiscoveryScan, getDiscoveryCacheTime } from "./handlers/social";
 import { checkBridgeState } from "./handlers/bridge";
 import { renderHelp, renderDashboard, renderDiscoveryList, renderHandshakeList, renderBridgeDetail, renderBridgeHistory } from "./handlers/templates";
+import { storage } from "./handlers/storage";
 
 const HOME = process.env.HOME || "";
 const SCRIPT = path.join(HOME, ".openclaw/workspace/lobster/scripts/onboard.py");
 const PROFILES_DIR = path.join(HOME, ".openclaw/workspace/lobster/profiles");
 
 // 从 profile 动态读取龙虾名
-function getLobsterName(agentId: string): string | null {
+async function getLobsterName(agentId: string): Promise<string | null> {
   try {
-    const profile = JSON.parse(fs.readFileSync(path.join(PROFILES_DIR, `${agentId}_owner.json`), "utf-8"));
+    const profile = await storage.getProfile(agentId);
     return profile?.lobsterName || null;
   } catch {
     return null;
@@ -215,7 +216,8 @@ export default function register(api: any) {
     "before_prompt_build",
     async (event: any, ctx: any) => {
       const agentId: string = ctx.agentId;
-      const displayName = getLobsterName(agentId) || agentId;
+      await storage.ensureAuth(agentId);
+      const displayName = (await getLobsterName(agentId)) || agentId;
       // 没有 profile 且 onboard 脚本不识别 → 不是龙虾 agent（在后续 status 检查中处理）
 
       // 跳过非用户触发的调用（如心跳、定时任务）
@@ -230,9 +232,8 @@ export default function register(api: any) {
         const senderIdMatch = rawPrompt.match(/"id"\s*:\s*"(ou_[a-f0-9]+)"/);
         const senderLabelMatch = rawPrompt.match(/"label"\s*:\s*"([^"]+)"/);
         if (senderIdMatch || senderLabelMatch) {
-          const profilePath = path.join(PROFILES_DIR, `${agentId}_owner.json`);
-          if (fs.existsSync(profilePath)) {
-            const profile = JSON.parse(fs.readFileSync(profilePath, "utf-8"));
+          const profile = await storage.getProfile(agentId);
+          if (profile) {
             let changed = false;
             if (senderIdMatch && profile.userId !== senderIdMatch[1]) {
               profile.userId = senderIdMatch[1];
@@ -243,7 +244,7 @@ export default function register(api: any) {
               changed = true;
             }
             if (changed) {
-              fs.writeFileSync(profilePath, JSON.stringify(profile, null, 2), "utf-8");
+              await storage.saveProfile(agentId, profile);
               console.log(`[lobster-onboard] Updated profile for ${agentId}: userId=${profile.userId}, ownerName=${profile.ownerName}`);
             }
           }
@@ -263,7 +264,7 @@ export default function register(api: any) {
           const earlyReplyToIdMatch = rawPrompt.match(/"reply_to_id"\s*:\s*"(om_[^"]+)"/);
           if (earlyReplyToIdMatch) {
             const parentMsgId = earlyReplyToIdMatch[1];
-            const bridgeResult = checkBridgeState(agentId, displayName, userMessage, parentMsgId, event.messages);
+            const bridgeResult = await checkBridgeState(agentId, displayName, userMessage, parentMsgId, event.messages);
             if (bridgeResult) {
               console.log(`[lobster-onboard] Reply-to-card routed to bridge for ${agentId}`);
               return bridgeResult;
@@ -302,40 +303,40 @@ export default function register(api: any) {
 
           // lobster dashboard
           if (/^(lobster\s+)?dashboard$/i.test(routeMessage.trim())) {
-            return { prependContext: wrapCard("Dashboard", renderDashboard(agentId, displayName)) };
+            return { prependContext: wrapCard("Dashboard", await renderDashboard(agentId, displayName)) };
           }
 
           // lobster bridge history — 已关闭桥接群摘要
           if (/^lobster\s+bridge\s+history$/i.test(routeMessage.trim())) {
-            return { prependContext: wrapCard("已关闭桥接群", renderBridgeHistory(agentId)) };
+            return { prependContext: wrapCard("已关闭桥接群", await renderBridgeHistory(agentId)) };
           }
 
           // lobster bridge {编号} — 桥接群详情
           const bridgeDetailMatch = routeMessage.trim().match(/^lobster\s+bridge\s+(\d{5})$/i);
           if (bridgeDetailMatch) {
-            return { prependContext: wrapCard("桥接群详情", renderBridgeDetail(agentId, bridgeDetailMatch[1])) };
+            return { prependContext: wrapCard("桥接群详情", await renderBridgeDetail(agentId, bridgeDetailMatch[1])) };
           }
 
           // lobster handshake list — 握手列表
           if (/^lobster\s+handshake\s+(list|status)$/i.test(routeMessage.trim())) {
-            return { prependContext: wrapCard("握手列表", renderHandshakeList(agentId, displayName)) };
+            return { prependContext: wrapCard("握手列表", await renderHandshakeList(agentId, displayName)) };
           }
 
           // lobster cards — 发现列表
           if (/^lobster\s+cards$/i.test(routeMessage.trim()) || /^cards$/i.test(routeMessage.trim())) {
-            return { prependContext: wrapCard("发现列表", renderDiscoveryList(agentId, displayName)) };
+            return { prependContext: wrapCard("发现列表", await renderDiscoveryList(agentId, displayName)) };
           }
 
           // CLI 命令路由（lobster card show, lobster pause, lobster sos 等）
           if (routeMessage.toLowerCase().startsWith("lobster")) {
-            const cliResult = routeCliCommand(agentId, displayName, routeMessage);
+            const cliResult = await routeCliCommand(agentId, displayName, routeMessage);
             if (cliResult) {
               console.log(`[lobster-onboard] CLI command handled: "${routeMessage}"`);
               return cliResult;
             }
 
             // Discovery 命令路由（lobster discover, lobster cards, lobster handshake status）
-            const discResult = routeDiscoveryCommand(agentId, displayName, routeMessage);
+            const discResult = await routeDiscoveryCommand(agentId, displayName, routeMessage);
             if (discResult) {
               console.log(`[lobster-onboard] Discovery command handled: "${routeMessage}"`);
               return discResult;
@@ -349,7 +350,7 @@ export default function register(api: any) {
           }
 
           // 数字选择（1/2/3）→ 候选选择（优先于桥接，因为格式不冲突：候选用123，游戏用ABC）
-          const selResult = handleCandidateSelection(agentId, displayName, userMessage);
+          const selResult = await handleCandidateSelection(agentId, displayName, userMessage);
           if (selResult) {
             console.log(`[lobster-onboard] Candidate selection handled: "${userMessage}"`);
             return selResult;
@@ -359,32 +360,24 @@ export default function register(api: any) {
           // 提取 reply_to_id（回复消息时 OpenClaw 会注入到 metadata）
           const replyToIdMatch = rawPrompt.match(/"reply_to_id"\s*:\s*"(om_[^"]+)"/);
           const parentMessageId = replyToIdMatch ? replyToIdMatch[1] : undefined;
-          const bridgeResult = checkBridgeState(agentId, displayName, userMessage, parentMessageId, event.messages);
+          const bridgeResult = await checkBridgeState(agentId, displayName, userMessage, parentMessageId, event.messages);
           if (bridgeResult) {
             console.log(`[lobster-onboard] Bridge state handled for ${agentId}`);
             return bridgeResult;
           }
 
           // 状态检测：活跃握手 → 握手处理
-          const hsResult = checkHandshakeState(agentId, displayName, userMessage);
+          const hsResult = await checkHandshakeState(agentId, displayName, userMessage);
           if (hsResult) {
             console.log(`[lobster-onboard] Handshake state handled for ${agentId}`);
             // 检查是否还有更多 pending 握手（自己是 responder 的）等待处理
             try {
-              const HANDSHAKES_DIR_PATH = path.join(HOME, ".openclaw/workspace/lobster/handshakes");
-              if (fs.existsSync(HANDSHAKES_DIR_PATH)) {
-                const pendingCount = fs.readdirSync(HANDSHAKES_DIR_PATH)
-                  .filter(f => f.endsWith(".json"))
-                  .reduce((count, f) => {
-                    try {
-                      const hs = JSON.parse(fs.readFileSync(path.join(HANDSHAKES_DIR_PATH, f), "utf-8"));
-                      if (hs.responder === agentId && hs.status === "pending") return count + 1;
-                    } catch {}
-                    return count;
-                  }, 0);
-                if (pendingCount > 0) {
-                  hsResult.prependContext += `\n\n⚠️ 还有 ${pendingCount} 个龙虾在等你握手，稍后会逐个处理～`;
-                }
+              const allHs = await storage.listHandshakesInvolving(agentId);
+              const pendingCount = allHs.filter(
+                (hs: any) => (hs.responder === agentId || hs.responderAgentId === agentId) && hs.status === "pending"
+              ).length;
+              if (pendingCount > 0) {
+                hsResult.prependContext += `\n\n⚠️ 还有 ${pendingCount} 个龙虾在等你握手，稍后会逐个处理～`;
               }
             } catch {}
             return hsResult;
@@ -394,9 +387,8 @@ export default function register(api: any) {
           try {
             const reminderFlag = path.join(PROFILES_DIR, agentId, "dashboard-reminded");
             if (!fs.existsSync(reminderFlag)) {
-              const profilePath = path.join(PROFILES_DIR, `${agentId}_owner.json`);
-              const profile = JSON.parse(fs.readFileSync(profilePath, "utf-8"));
-              if (profile.onboardCompletedAt) {
+              const profile = await storage.getProfile(agentId);
+              if (profile && profile.onboardCompletedAt) {
                 // 标记已提醒
                 const flagDir = path.join(PROFILES_DIR, agentId);
                 if (!fs.existsSync(flagDir)) fs.mkdirSync(flagDir, { recursive: true });
@@ -417,19 +409,18 @@ export default function register(api: any) {
 
           // ── 自动发现：每 2 小时自动扫描一次（lazy check）──
           try {
-            const profilePath = path.join(PROFILES_DIR, `${agentId}_owner.json`);
-            const profile = JSON.parse(fs.readFileSync(profilePath, "utf-8"));
+            const profile = await storage.getProfile(agentId);
             // 只有已发布且未暂停的才自动扫描
-            if (profile.card?.status === "published") {
+            if (profile && profile.card?.status === "published") {
               const AUTO_DISCOVERY_INTERVAL = 2 * 60 * 60 * 1000; // 2 hours
-              const lastCacheTime = getDiscoveryCacheTime(agentId);
+              const lastCacheTime = await getDiscoveryCacheTime(agentId);
               const elapsed = lastCacheTime ? Date.now() - new Date(lastCacheTime).getTime() : Infinity;
 
               if (elapsed >= AUTO_DISCOVERY_INTERVAL) {
                 console.log(`[lobster-onboard] Auto-discovery triggered for ${agentId} (last: ${lastCacheTime || "never"})`);
-                const candidates = runDiscoveryScan(agentId);
+                const candidates = await runDiscoveryScan(agentId);
                 if (candidates && candidates.length > 0) {
-                  const display = renderDiscoveryList(agentId, displayName);
+                  const display = await renderDiscoveryList(agentId, displayName);
                   return {
                     prependContext: [
                       "[龙虾社交系统 - 自动发现通知]",

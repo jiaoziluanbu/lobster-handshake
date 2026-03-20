@@ -3,34 +3,29 @@
  *
  * Manages bridge state, chat relay, game lifecycle, defense checks,
  * and expiration/reminder logic for the lobster social plugin.
+ *
+ * Uses the storage abstraction layer for all social data persistence.
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { storage } from "./storage";
 
 const HOME = process.env.HOME || "";
 const LOBSTER_DIR = path.join(HOME, ".openclaw/workspace/lobster");
-const BRIDGES_DIR = path.join(LOBSTER_DIR, "bridges");
-const MAILBOX_DIR = path.join(LOBSTER_DIR, "mailbox");
-const GAMES_DIR = path.join(LOBSTER_DIR, "games");
-const PROFILES_DIR = path.join(LOBSTER_DIR, "profiles");
 const SCRIPTS_DIR = path.join(LOBSTER_DIR, "scripts");
-const HANDSHAKES_DIR = path.join(LOBSTER_DIR, "handshakes");
-const EVENTS_FILE = path.join(LOBSTER_DIR, "events.jsonl");
 
 // ─── Helper Types ────────────────────────────────────────────────
-
-interface BridgeAgent {
-  id: string;
-  userId?: string;
-}
 
 interface Bridge {
   bridgeId: string;
   bridgeNumber?: string;
-  agentA: BridgeAgent;
-  agentB: BridgeAgent;
+  agentA: string;
+  agentB: string;
+  userA?: string;
+  userB?: string;
   status: string;
   createdAt: string;
   expiresAt: string;
@@ -39,8 +34,11 @@ interface Bridge {
   chatHistory?: ChatEntry[];
   silentWakeCount?: number;
   strikeCount?: { userA: number; userB: number };
-  openerPending?: string;
+  openerPending?: string | string[];
   sosPending?: string;
+  lobsterChatPending?: string;
+  members?: any;
+  cardMessageIds?: any;
   [key: string]: any;
 }
 
@@ -66,102 +64,34 @@ type HandlerResult = { prependContext: string } | null;
 
 // ─── Utility: Event Logging ──────────────────────────────────────
 
-function logEvent(event: string, bridgeId: string, data: Record<string, any> = {}): void {
+async function logEvent(event: string, bridgeId: string, data: Record<string, any> = {}): Promise<void> {
   try {
-    const entry = JSON.stringify({
-      event,
+    await storage.logEvent({
+      eventType: event,
       bridgeId,
-      timestamp: new Date().toISOString(),
       data,
+      agentId: "_system",
     });
-    fs.appendFileSync(EVENTS_FILE, entry + "\n", "utf-8");
   } catch {
     // silently ignore logging failures
   }
 }
 
-// ─── Helper: Find Active Bridge ──────────────────────────────────
+// ─── Helper: Write Bridge to Temp File (for feishu_card.py) ──────
 
-function findActiveBridge(
-  agentId: string
-): { bridge: Bridge; path: string; side: "agentA" | "agentB" } | null {
-  try {
-    if (!fs.existsSync(BRIDGES_DIR)) return null;
-    const files = fs.readdirSync(BRIDGES_DIR).filter((f) => f.endsWith(".json"));
-    for (const file of files) {
-      const filePath = path.join(BRIDGES_DIR, file);
-      try {
-        const bridge: Bridge = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-        if (bridge.status !== "ACTIVE") continue;
-        if (bridge.agentA?.id === agentId) {
-          return { bridge, path: filePath, side: "agentA" };
-        }
-        if (bridge.agentB?.id === agentId) {
-          return { bridge, path: filePath, side: "agentB" };
-        }
-      } catch {
-        continue;
-      }
-    }
-  } catch {
-    // directory read error
-  }
-  return null;
-}
-
-// ─── Helper: Unread Mailbox Messages ─────────────────────────────
-
-function getUnreadMailbox(bridgeId: string, agentId: string): { msg: MailboxMessage; filePath: string }[] {
-  const results: { msg: MailboxMessage; filePath: string }[] = [];
-  try {
-    const dir = path.join(MAILBOX_DIR, bridgeId);
-    if (!fs.existsSync(dir)) return results;
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
-    for (const file of files) {
-      const filePath = path.join(dir, file);
-      try {
-        const msg: MailboxMessage = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-        if (msg.toAgent === agentId && !msg.read) {
-          results.push({ msg, filePath });
-        }
-      } catch {
-        continue;
-      }
-    }
-    // sort by timestamp ascending
-    results.sort((a, b) => new Date(a.msg.timestamp).getTime() - new Date(b.msg.timestamp).getTime());
-  } catch {
-    // ignore
-  }
-  return results;
-}
-
-// ─── Helper: Write Mailbox Message ───────────────────────────────
-
-function writeMailboxMessage(bridgeId: string, msg: MailboxMessage): void {
-  try {
-    const dir = path.join(MAILBOX_DIR, bridgeId);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    // filename: timestamp_fromAgent.json (colons replaced with dashes)
-    const safeTs = msg.timestamp.replace(/:/g, "-");
-    const fileName = `${safeTs}_${msg.fromAgent}.json`;
-    const filePath = path.join(dir, fileName);
-    // atomic write: write to tmp then rename
-    const tmpPath = filePath + ".tmp";
-    fs.writeFileSync(tmpPath, JSON.stringify(msg, null, 2), "utf-8");
-    fs.renameSync(tmpPath, filePath);
-  } catch (err: any) {
-    console.error("[lobster-bridge] Failed to write mailbox message:", err?.message);
-  }
+function writeBridgeTemp(bridge: any): string {
+  const tmpPath = path.join(os.tmpdir(), `lobster_bridge_${bridge.bridgeId}.json`);
+  fs.writeFileSync(tmpPath, JSON.stringify(bridge, null, 2));
+  return tmpPath;
 }
 
 // ─── Helper: Append Chat History ─────────────────────────────────
 
-function appendChatHistory(bridgePath: string, bridge: Bridge, entry: ChatEntry): void {
+async function appendChatHistory(bridge: Bridge, entry: ChatEntry): Promise<void> {
   try {
     if (!bridge.chatHistory) bridge.chatHistory = [];
     bridge.chatHistory.push(entry);
-    fs.writeFileSync(bridgePath, JSON.stringify(bridge, null, 2), "utf-8");
+    await storage.saveBridge(bridge.bridgeId, bridge);
   } catch (err: any) {
     console.error("[lobster-bridge] Failed to append chat history:", err?.message);
   }
@@ -169,24 +99,15 @@ function appendChatHistory(bridgePath: string, bridge: Bridge, entry: ChatEntry)
 
 // ─── Helper: Refresh Feishu Card ─────────────────────────────────
 
-function refreshCard(bridgePath: string, side: string): void {
+function refreshCard(bridge: Bridge, side: string): void {
   try {
-    execFileSync("python3", [path.join(SCRIPTS_DIR, "feishu_card.py"), "refresh", bridgePath, side], {
+    const tmpPath = writeBridgeTemp(bridge);
+    execFileSync("python3", [path.join(SCRIPTS_DIR, "feishu_card.py"), "refresh", tmpPath, side], {
       timeout: 10000,
       encoding: "utf-8",
     });
   } catch {
     // card refresh is best-effort
-  }
-}
-
-// ─── Helper: Write Bridge File ───────────────────────────────────
-
-function writeBridge(bridgePath: string, bridge: Bridge): void {
-  try {
-    fs.writeFileSync(bridgePath, JSON.stringify(bridge, null, 2), "utf-8");
-  } catch (err: any) {
-    console.error("[lobster-bridge] Failed to write bridge:", err?.message);
   }
 }
 
@@ -213,7 +134,7 @@ function getBridgeNumber(bridge: Bridge): string {
 
 function getOtherName(bridge: Bridge, side: "agentA" | "agentB"): string {
   const other = side === "agentA" ? bridge.agentB : bridge.agentA;
-  return other.id;
+  return other;
 }
 
 // ─── Anti-Assistant Defense Prompt ────────────────────────────────
@@ -240,76 +161,62 @@ function buildDefensePrompt(strikeCount: number): string {
 }
 
 // ─── Helper: Complete Handshake When Bridge Ends ─────────────────
-// When a bridge is CLOSED or EXPIRED, mark the corresponding handshake as "completed"
-// so it no longer shows as "accepted" in handshake lists.
 
-function completeHandshakeForBridge(bridge: Bridge): void {
+async function completeHandshakeForBridge(bridge: Bridge): Promise<void> {
   try {
-    if (!fs.existsSync(HANDSHAKES_DIR)) return;
-    const files = fs.readdirSync(HANDSHAKES_DIR).filter((f) => f.endsWith(".json"));
-    for (const file of files) {
-      const filePath = path.join(HANDSHAKES_DIR, file);
-      try {
-        const hs = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-        if (hs.status !== "accepted") continue;
-        // Match by agent IDs (either direction)
-        const agents = [bridge.agentA?.id, bridge.agentB?.id].sort().join(",");
-        const hsAgents = [hs.initiator, hs.responder].sort().join(",");
-        if (agents === hsAgents) {
-          hs.status = "completed";
-          fs.writeFileSync(filePath, JSON.stringify(hs, null, 2), "utf-8");
-          console.log(`[lobster-bridge] Handshake ${hs.handshakeId} marked as completed`);
-        }
-      } catch { continue; }
+    const handshakes = await storage.listHandshakes();
+    for (const hs of handshakes) {
+      if (hs.status !== "accepted") continue;
+      // Match by agent IDs (either direction)
+      const agents = [bridge.agentA, bridge.agentB].sort().join(",");
+      const hsAgents = [hs.initiator, hs.responder].sort().join(",");
+      if (agents === hsAgents) {
+        hs.status = "completed";
+        await storage.saveHandshake(hs.handshakeId, hs);
+        console.log(`[lobster-bridge] Handshake ${hs.handshakeId} marked as completed`);
+      }
     }
   } catch {}
 }
 
 // ─── Helper: Check Closed Bridge Mailbox ─────────────────────────
-// When no active bridge is found, check if there are CLOSED/EXPIRED bridges
-// with unread mailbox messages (e.g., close notification from the other side)
 
-function checkClosedBridgeMailbox(agentId: string): HandlerResult {
+async function checkClosedBridgeMailbox(agentId: string): Promise<HandlerResult> {
   try {
-    if (!fs.existsSync(BRIDGES_DIR)) return null;
-    const files = fs.readdirSync(BRIDGES_DIR).filter((f) => f.endsWith(".json"));
-    for (const file of files) {
-      const filePath = path.join(BRIDGES_DIR, file);
-      try {
-        const bridge: Bridge = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-        if (bridge.status !== "CLOSED" && bridge.status !== "EXPIRED") continue;
+    const closedBridges = await storage.listBridgesByStatus("CLOSED");
+    const expiredBridges = await storage.listBridgesByStatus("EXPIRED");
+    const allBridges = [...closedBridges, ...expiredBridges];
 
-        let side: "agentA" | "agentB" | null = null;
-        if (bridge.agentA?.id === agentId) side = "agentA";
-        else if (bridge.agentB?.id === agentId) side = "agentB";
-        if (!side) continue;
+    for (const bridge of allBridges) {
+      let side: "agentA" | "agentB" | null = null;
+      if (bridge.agentA === agentId) side = "agentA";
+      else if (bridge.agentB === agentId) side = "agentB";
+      if (!side) continue;
 
-        const unread = getUnreadMailbox(bridge.bridgeId, agentId);
-        if (unread.length === 0) continue;
+      const unread = await storage.getUnreadMailbox(bridge.bridgeId, agentId);
+      if (unread.length === 0) continue;
 
-        const notifications: string[] = [];
-        const otherAgentName = side === "agentA"
-          ? (bridge.members?.agentB?.name || bridge.agentB.id)
-          : (bridge.members?.agentA?.name || bridge.agentA.id);
+      const notifications: string[] = [];
+      const otherAgentName = side === "agentA"
+        ? (bridge.members?.agentB?.name || bridge.agentB)
+        : (bridge.members?.agentA?.name || bridge.agentA);
 
-        for (const { msg, filePath: msgPath } of unread) {
-          msg.read = true;
-          try { fs.writeFileSync(msgPath, JSON.stringify(msg, null, 2), "utf-8"); } catch {}
-          notifications.push(msg.content);
-        }
+      for (const msg of unread) {
+        await storage.markMailboxRead(msg.msgId);
+        notifications.push(msg.content);
+      }
 
-        if (notifications.length > 0) {
-          const lastNotification = notifications[notifications.length - 1];
-          return {
-            prependContext: [
-              "[龙虾社交系统 - 系统通知]",
-              `请告诉用户：${otherAgentName}那边${lastNotification}。这次聊天到这里啦，感谢相遇～🦞`,
-              "---",
-              "用户消息：",
-            ].join("\n"),
-          };
-        }
-      } catch { continue; }
+      if (notifications.length > 0) {
+        const lastNotification = notifications[notifications.length - 1];
+        return {
+          prependContext: [
+            "[龙虾社交系统 - 系统通知]",
+            `请告诉用户：${otherAgentName}那边${lastNotification}。这次聊天到这里啦，感谢相遇～🦞`,
+            "---",
+            "用户消息：",
+          ].join("\n"),
+        };
+      }
     }
   } catch {}
   return null;
@@ -317,25 +224,25 @@ function checkClosedBridgeMailbox(agentId: string): HandlerResult {
 
 // ─── Main: checkBridgeState ──────────────────────────────────────
 
-export function checkBridgeState(
+export async function checkBridgeState(
   agentId: string,
   displayName: string,
   userMessage: string,
   parentMessageId?: string,
   messages?: unknown[]
-): HandlerResult {
+): Promise<HandlerResult> {
   try {
     // 1. Find active bridge
-    const found = findActiveBridge(agentId);
+    const found = await storage.findActiveBridge(agentId);
 
     // If no active bridge, check for CLOSED/EXPIRED bridges with unread mailbox
     if (!found) {
-      const closedResult = checkClosedBridgeMailbox(agentId);
+      const closedResult = await checkClosedBridgeMailbox(agentId);
       if (closedResult) return closedResult;
       return null;
     }
 
-    const { bridge, path: bridgePath, side } = found;
+    const { bridge, side } = found;
     const bridgeNumber = getBridgeNumber(bridge);
 
     // ─── Helper: strip display formatting from LLM response ──
@@ -375,18 +282,18 @@ export function checkBridgeState(
       : bridge.openerPending ? [bridge.openerPending] : [];
     if (pendingOpeners.includes(agentId) && Array.isArray(messages)) {
       const agentRole = side === "agentA" ? "agentA" : "agentB";
-      const otherAgentId = side === "agentA" ? bridge.agentB.id : bridge.agentA.id;
+      const otherAgentId = side === "agentA" ? bridge.agentB : bridge.agentA;
       const rawText = extractAssistantText(messages);
       if (rawText) {
         const cleaned = stripDisplayFormat(rawText);
         const opener = cleaned.length > 200 ? cleaned.slice(0, 200) + "…" : cleaned;
-        appendChatHistory(bridgePath, bridge, {
+        await appendChatHistory(bridge, {
           role: agentRole,
           content: opener,
           timestamp: new Date().toISOString(),
         });
         // Write to mailbox so other side's lobster can notify its owner
-        writeMailboxMessage(bridge.bridgeId, {
+        await storage.writeMailboxMessage({
           msgId: genMsgId(),
           bridgeId: bridge.bridgeId,
           fromAgent: agentId,
@@ -404,9 +311,9 @@ export function checkBridgeState(
       } else {
         delete bridge.openerPending;
       }
-      writeBridge(bridgePath, bridge);
-      refreshCard(bridgePath, "agentA");
-      refreshCard(bridgePath, "agentB");
+      await storage.saveBridge(bridge.bridgeId, bridge);
+      refreshCard(bridge, "agentA");
+      refreshCard(bridge, "agentB");
     }
 
     // ─── Lobster Chat Capture: parse multi-round conversation ──
@@ -423,7 +330,7 @@ export function checkBridgeState(
         }
         if (rounds.length > 0) {
           const isA = side === "agentA";
-          const otherAgentId = isA ? bridge.agentB.id : bridge.agentA.id;
+          const otherAgentId = isA ? bridge.agentB : bridge.agentA;
           const now = Date.now();
           for (let i = 0; i < rounds.length; i++) {
             const r = rounds[i];
@@ -435,15 +342,14 @@ export function checkBridgeState(
               role = isA ? "agentB" : "agentA";
             }
             const ts = new Date(now + i * 1000).toISOString();
-            appendChatHistory(bridgePath, bridge, {
+            await appendChatHistory(bridge, {
               role,
               content: r.content,
               timestamp: ts,
             });
           }
           // Write mailbox to notify the other side about the last message
-          const lastRound = rounds[rounds.length - 1];
-          writeMailboxMessage(bridge.bridgeId, {
+          await storage.writeMailboxMessage({
             msgId: genMsgId(),
             bridgeId: bridge.bridgeId,
             fromAgent: agentId,
@@ -453,18 +359,18 @@ export function checkBridgeState(
             timestamp: new Date().toISOString(),
             signature: agentId,
           });
-          refreshCard(bridgePath, "agentA");
-          refreshCard(bridgePath, "agentB");
+          refreshCard(bridge, "agentA");
+          refreshCard(bridge, "agentB");
         }
       }
       delete bridge.lobsterChatPending;
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
     }
 
     // Clean up stale sosPending if present (no longer used)
     if (bridge.sosPending) {
       delete bridge.sosPending;
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
     }
     const otherName = getOtherName(bridge, side);
     const now = Date.now();
@@ -475,12 +381,12 @@ export function checkBridgeState(
       bridge.status = "EXPIRED";
       if (bridge.gameStatus === "in_progress") {
         bridge.gameStatus = "timeout";
-        logEvent("light_game_timeout", bridge.bridgeId);
+        await logEvent("light_game_timeout", bridge.bridgeId);
       }
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
 
       // Mark corresponding handshake as completed
-      completeHandshakeForBridge(bridge);
+      await completeHandshakeForBridge(bridge);
 
       return {
         prependContext: [
@@ -505,7 +411,7 @@ export function checkBridgeState(
     if (timeLeft <= FIFTEEN_MIN && !bridge.reminders["15min"]) {
       bridge.reminders["15min"] = true;
       bridge.reminders["2h"] = true; // also mark 2h if not already
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
       reminderContext = [
         "[龙虾社交系统 - 最后提醒]",
         `请在回复中告诉用户：聊天窗口快到期了（约15分钟），要续期吗？不续的话我会帮你们体面收尾的～`,
@@ -513,7 +419,7 @@ export function checkBridgeState(
       ].join("\n");
     } else if (timeLeft <= TWO_HOURS && !bridge.reminders["2h"]) {
       bridge.reminders["2h"] = true;
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
       reminderContext = [
         "[龙虾社交系统 - 到期提醒]",
         `请在回复中告诉用户：你和${otherName}的聊天窗口还有约 2 小时就到期了。想续期的话告诉我～`,
@@ -525,14 +431,14 @@ export function checkBridgeState(
     if (/^(续期|继续|extend)$/i.test(userMessage.trim())) {
       bridge.expiresAt = new Date(now + 24 * 60 * 60 * 1000).toISOString();
       bridge.reminders = { "2h": false, "15min": false };
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
 
       // Notify other side via mailbox
-      writeMailboxMessage(bridge.bridgeId, {
+      await storage.writeMailboxMessage({
         msgId: genMsgId(),
         bridgeId: bridge.bridgeId,
         fromAgent: agentId,
-        toAgent: side === "agentA" ? bridge.agentB.id : bridge.agentA.id,
+        toAgent: side === "agentA" ? bridge.agentB : bridge.agentA,
         type: "system",
         content: "对方已续期 24 小时",
         timestamp: new Date().toISOString(),
@@ -551,17 +457,17 @@ export function checkBridgeState(
 
     if (/^(结束|关闭|end)$/i.test(userMessage.trim())) {
       bridge.status = "CLOSED";
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
 
       // Mark corresponding handshake as completed
-      completeHandshakeForBridge(bridge);
+      await completeHandshakeForBridge(bridge);
 
       // Notify other side
-      writeMailboxMessage(bridge.bridgeId, {
+      await storage.writeMailboxMessage({
         msgId: genMsgId(),
         bridgeId: bridge.bridgeId,
         fromAgent: agentId,
-        toAgent: side === "agentA" ? bridge.agentB.id : bridge.agentA.id,
+        toAgent: side === "agentA" ? bridge.agentB : bridge.agentA,
         type: "system",
         content: "对方已结束了这次聊天",
         timestamp: new Date().toISOString(),
@@ -582,7 +488,8 @@ export function checkBridgeState(
     // Detect: "To XXXXX：content" OR reply to bridge card message
     // But if game is in_progress and message looks like a game answer, skip chat detection
     const isGameAnswer = bridge.gameStatus === "in_progress" &&
-      (/^[A-Z]$/i.test(userMessage.trim()) || /^(跳过|skip)$/i.test(userMessage.trim()));
+      (/^[A-Z]$/i.test(userMessage.trim()) || /^(跳过|skip)$/i.test(userMessage.trim()) ||
+       /^我?(?:选|选了|choose)\s*[A-Z]$/i.test(userMessage.trim()));
 
     let chatContent: string | null = null;
 
@@ -609,11 +516,11 @@ export function checkBridgeState(
     }
 
     if (chatContent) {
-      const otherAgentId = side === "agentA" ? bridge.agentB.id : bridge.agentA.id;
+      const otherAgentId = side === "agentA" ? bridge.agentB : bridge.agentA;
       const userRole = side === "agentA" ? "userA" : "userB";
 
       // Write to mailbox
-      writeMailboxMessage(bridge.bridgeId, {
+      await storage.writeMailboxMessage({
         msgId: genMsgId(),
         bridgeId: bridge.bridgeId,
         fromAgent: agentId,
@@ -625,16 +532,16 @@ export function checkBridgeState(
       });
 
       // Append to chatHistory
-      appendChatHistory(bridgePath, bridge, {
+      await appendChatHistory(bridge, {
         role: userRole,
         content: chatContent,
         timestamp: new Date().toISOString(),
       });
 
       // Refresh cards for both sides
-      refreshCard(bridgePath, side);
+      refreshCard(bridge, side);
       const otherSide = side === "agentA" ? "agentB" : "agentA";
-      refreshCard(bridgePath, otherSide);
+      refreshCard(bridge, otherSide);
 
       return {
         prependContext: [
@@ -648,20 +555,25 @@ export function checkBridgeState(
       };
     }
 
+    // ─── (e-0) Game Answer Fast Path ──────────────────────────
+    // When user is answering game, process it BEFORE mailbox check.
+    // Otherwise mailbox (containing other side's game_answer) returns first,
+    // and this user's answer never gets recorded.
+    if (isGameAnswer && bridge.gameStatus === "in_progress") {
+      return await handleGameInProgress(bridge, bridgeNumber, otherName, side, agentId, userMessage, reminderContext);
+    }
+
     // ─── (e) Mailbox Check (unread messages) ─────────────────
-    const unread = getUnreadMailbox(bridge.bridgeId, agentId);
+    const unread = await storage.getUnreadMailbox(bridge.bridgeId, agentId);
     if (unread.length > 0) {
       const incomingMessages: string[] = [];
       const myUserKey = side === "agentA" ? "userB" : "userA"; // 对方用户的 strike
       const sc = bridge.strikeCount || { userA: 0, userB: 0 };
       const currentStrikeCount = (sc as any)[myUserKey] || 0;
 
-      for (const { msg, filePath } of unread) {
+      for (const msg of unread) {
         // Mark as read
-        msg.read = true;
-        try {
-          fs.writeFileSync(filePath, JSON.stringify(msg, null, 2), "utf-8");
-        } catch {}
+        await storage.markMailboxRead(msg.msgId);
 
         // Append to chatHistory if chat type
         if (msg.type === "chat") {
@@ -671,7 +583,7 @@ export function checkBridgeState(
             (e) => e.content === msg.content && e.role === otherRole
           );
           if (!isDuplicate) {
-            appendChatHistory(bridgePath, bridge, {
+            await appendChatHistory(bridge, {
               role: otherRole,
               content: msg.content,
               timestamp: msg.timestamp,
@@ -689,8 +601,8 @@ export function checkBridgeState(
               : bridge.openerPending ? [bridge.openerPending] : [];
             if (!existing.includes(agentId)) existing.push(agentId);
             bridge.openerPending = existing;
-            writeBridge(bridgePath, bridge);
-            refreshCard(bridgePath, side);
+            await storage.saveBridge(bridge.bridgeId, bridge);
+            refreshCard(bridge, side);
             return {
               prependContext: [
                 reminderContext,
@@ -723,7 +635,7 @@ export function checkBridgeState(
       }
 
       // Refresh card after processing
-      refreshCard(bridgePath, side);
+      refreshCard(bridge, side);
 
       if (incomingMessages.length > 0) {
         // Get other agent's display name
@@ -767,15 +679,15 @@ export function checkBridgeState(
 
     // ─── (f) Game Status Check ───────────────────────────────
     if (bridge.gameStatus === "pending") {
-      return handleGamePending(bridge, bridgePath, bridgeNumber, otherName, side, agentId, reminderContext);
+      return await handleGamePending(bridge, bridgeNumber, otherName, side, agentId, reminderContext);
     }
 
     if (bridge.gameStatus === "in_progress") {
-      return handleGameInProgress(bridge, bridgePath, bridgeNumber, otherName, side, agentId, userMessage, reminderContext);
+      return await handleGameInProgress(bridge, bridgeNumber, otherName, side, agentId, userMessage, reminderContext);
     }
 
     // ─── (g) Silent Wake Detection ──────────────────────────
-    const silentResult = handleSilentWake(bridge, bridgePath, side, agentId, displayName);
+    const silentResult = await handleSilentWake(bridge, side, agentId, displayName);
     if (silentResult) {
       return {
         prependContext: [reminderContext, silentResult.prependContext].join("\n"),
@@ -785,20 +697,15 @@ export function checkBridgeState(
     // ─── (h) Check for pending handshake decisions ─────────
     let hsReminder = "";
     try {
-      if (fs.existsSync(HANDSHAKES_DIR)) {
-        const hsFiles = fs.readdirSync(HANDSHAKES_DIR).filter((f) => f.endsWith(".json"));
-        for (const f of hsFiles) {
-          try {
-            const hs = JSON.parse(fs.readFileSync(path.join(HANDSHAKES_DIR, f), "utf-8"));
-            if (
-              hs.status === "waiting_decisions" &&
-              (hs.initiator === agentId || hs.responder === agentId) &&
-              !hs.ownerDecisions?.[agentId]
-            ) {
-              hsReminder = `\n⚠️ 你还有一个待处理的握手决策！发送「lobster handshake status」查看详情，或回复「lobster accept」/「lobster reject」做出决策。`;
-              break;
-            }
-          } catch {}
+      const handshakes = await storage.listHandshakes();
+      for (const hs of handshakes) {
+        if (
+          hs.status === "waiting_decisions" &&
+          (hs.initiator === agentId || hs.responder === agentId) &&
+          !hs.ownerDecisions?.[agentId]
+        ) {
+          hsReminder = `\n⚠️ 你还有一个待处理的握手决策！发送「lobster handshake status」查看详情，或回复「lobster accept」/「lobster reject」做出决策。`;
+          break;
         }
       }
     } catch {}
@@ -828,38 +735,28 @@ export function checkBridgeState(
 
 // ─── Game: Pending ───────────────────────────────────────────────
 
-function handleGamePending(
+async function handleGamePending(
   bridge: Bridge,
-  bridgePath: string,
   bridgeNumber: string,
   otherName: string,
   side: "agentA" | "agentB",
   agentId: string,
   reminderContext: string
-): HandlerResult {
+): Promise<HandlerResult> {
   try {
-    // Read game bank
-    const gameBankPath = path.join(GAMES_DIR, "game-bank.json");
-    if (!fs.existsSync(gameBankPath)) {
-      // No game bank, skip game
-      bridge.gameStatus = "skipped";
-      writeBridge(bridgePath, bridge);
-      return null;
-    }
-
-    const gameBank = JSON.parse(fs.readFileSync(gameBankPath, "utf-8"));
-    const templates = (gameBank.templates || []).filter((t: any) => t.status === "active");
+    // Read game bank (sync, local)
+    const gameBank = storage.getGameBank();
+    const templates = ((gameBank as any).templates || []).filter((t: any) => t.status === "active");
     if (templates.length === 0) {
       bridge.gameStatus = "skipped";
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
       return null;
     }
 
     // Pick random template
     const template = templates[Math.floor(Math.random() * templates.length)];
 
-    // Create game state file
-    const gameFilePath = path.join(GAMES_DIR, `${bridge.bridgeId}_game.json`);
+    // Create game state
     const gameState = {
       gameId: "game_" + Date.now().toString(36),
       bridgeId: bridge.bridgeId,
@@ -867,20 +764,19 @@ function handleGamePending(
       status: "in_progress",
       startedAt: new Date().toISOString(),
       answers: {
-        [bridge.agentA.id]: null,
-        [bridge.agentB.id]: null,
+        [bridge.agentA]: null,
+        [bridge.agentB]: null,
       },
       result: null,
     };
 
-    if (!fs.existsSync(GAMES_DIR)) fs.mkdirSync(GAMES_DIR, { recursive: true });
-    fs.writeFileSync(gameFilePath, JSON.stringify(gameState, null, 2), "utf-8");
+    await storage.saveGame(bridge.bridgeId, gameState);
 
     // Update bridge
     bridge.gameStatus = "in_progress";
-    writeBridge(bridgePath, bridge);
+    await storage.saveBridge(bridge.bridgeId, bridge);
 
-    logEvent("light_game_triggered", bridge.bridgeId, { gameId: gameState.gameId });
+    await logEvent("light_game_triggered", bridge.bridgeId, { gameId: gameState.gameId });
 
     // Build options text
     const options = template.options || [];
@@ -916,37 +812,35 @@ function handleGamePending(
 
 // ─── Game: In Progress ───────────────────────────────────────────
 
-function handleGameInProgress(
+async function handleGameInProgress(
   bridge: Bridge,
-  bridgePath: string,
   bridgeNumber: string,
   otherName: string,
   side: "agentA" | "agentB",
   agentId: string,
   userMessage: string,
   reminderContext: string
-): HandlerResult {
+): Promise<HandlerResult> {
   try {
-    const gameFilePath = path.join(GAMES_DIR, `${bridge.bridgeId}_game.json`);
-    if (!fs.existsSync(gameFilePath)) {
-      // Game file missing, reset
+    const game = await storage.getGame(bridge.bridgeId);
+    if (!game) {
+      // Game data missing, reset
       bridge.gameStatus = "skipped";
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
       return null;
     }
 
-    const game = JSON.parse(fs.readFileSync(gameFilePath, "utf-8"));
     const trimmedMsg = userMessage.trim();
     const isSkip = /^(跳过|skip)$/i.test(trimmedMsg);
-    const answerMatch = trimmedMsg.match(/^([A-Z])$/i);
+    const answerMatch = trimmedMsg.match(/^([A-Z])$/i) || trimmedMsg.match(/^我?(?:选|选了|choose)\s*([A-Z])$/i);
 
     // Handle skip
     if (isSkip) {
       game.status = "skipped";
-      fs.writeFileSync(gameFilePath, JSON.stringify(game, null, 2), "utf-8");
+      await storage.saveGame(bridge.bridgeId, game);
       bridge.gameStatus = "skipped";
-      writeBridge(bridgePath, bridge);
-      logEvent("light_game_skipped", bridge.bridgeId, { skippedBy: agentId });
+      await storage.saveBridge(bridge.bridgeId, bridge);
+      await logEvent("light_game_skipped", bridge.bridgeId, { skippedBy: agentId });
 
       return {
         prependContext: [
@@ -966,20 +860,20 @@ function handleGameInProgress(
     if (answerMatch) {
       const answer = answerMatch[1].toUpperCase();
       game.answers[agentId] = answer;
-      fs.writeFileSync(gameFilePath, JSON.stringify(game, null, 2), "utf-8");
+      await storage.saveGame(bridge.bridgeId, game);
 
       // Write game answer to chatHistory
       const userRole = side === "agentA" ? "userA" : "userB";
-      appendChatHistory(bridgePath, bridge, {
+      await appendChatHistory(bridge, {
         role: userRole,
         content: answer,
         timestamp: new Date().toISOString(),
       });
-      refreshCard(bridgePath, side);
+      refreshCard(bridge, side);
 
       // Write game answer to mailbox
-      const otherAgentId = side === "agentA" ? bridge.agentB.id : bridge.agentA.id;
-      writeMailboxMessage(bridge.bridgeId, {
+      const otherAgentId = side === "agentA" ? bridge.agentB : bridge.agentA;
+      await storage.writeMailboxMessage({
         msgId: genMsgId(),
         bridgeId: bridge.bridgeId,
         fromAgent: agentId,
@@ -995,7 +889,7 @@ function handleGameInProgress(
 
       if (otherAnswer !== null && otherAnswer !== undefined) {
         // Both answered — determine result
-        return resolveGameResult(game, gameFilePath, bridge, bridgePath, bridgeNumber, otherName, agentId, answer, otherAnswer, side, reminderContext);
+        return await resolveGameResult(game, bridge, bridgeNumber, otherName, agentId, answer, otherAnswer, side, reminderContext);
       }
 
       // Waiting for other
@@ -1045,11 +939,9 @@ function handleGameInProgress(
 
 // ─── Game: Resolve Result ────────────────────────────────────────
 
-function resolveGameResult(
+async function resolveGameResult(
   game: any,
-  gameFilePath: string,
   bridge: Bridge,
-  bridgePath: string,
   bridgeNumber: string,
   otherName: string,
   agentId: string,
@@ -1057,14 +949,13 @@ function resolveGameResult(
   otherAnswer: string,
   side: "agentA" | "agentB",
   reminderContext: string
-): HandlerResult {
+): Promise<HandlerResult> {
   try {
-    // Load template for option texts
+    // Load template for option texts from game bank (sync, local)
     let template: any = {};
     try {
-      const gameBankPath = path.join(GAMES_DIR, "game-bank.json");
-      const gameBank = JSON.parse(fs.readFileSync(gameBankPath, "utf-8"));
-      template = (gameBank.templates || []).find((t: any) => (t.id || t.templateId) === game.templateId) || {};
+      const gameBank = storage.getGameBank();
+      template = ((gameBank as any).templates || []).find((t: any) => (t.id || t.templateId) === game.templateId) || {};
     } catch {}
 
     const options = template.options || [];
@@ -1081,7 +972,7 @@ function resolveGameResult(
         "",
         "请根据题目场景自然延伸一个轻松的 follow-up 问题。",
       ].join("\n");
-      logEvent("light_game_branch_same", bridge.bridgeId);
+      await logEvent("light_game_branch_same", bridge.bridgeId);
     } else {
       result = "different_option";
       const aText = side === "agentA" ? myOptionText : otherOptionText;
@@ -1091,22 +982,22 @@ function resolveGameResult(
         "",
         "请自然延伸一个搭桥问题，引导找到两种选择之间的交集或共同点。",
       ].join("\n");
-      logEvent("light_game_branch_diff", bridge.bridgeId);
+      await logEvent("light_game_branch_diff", bridge.bridgeId);
     }
 
     // Update game
     game.status = "completed";
     game.result = result;
-    fs.writeFileSync(gameFilePath, JSON.stringify(game, null, 2), "utf-8");
+    await storage.saveGame(bridge.bridgeId, game);
 
     // Update bridge
     bridge.gameStatus = "completed";
 
     // Build game result summary
-    const agentAName = bridge.members?.agentA?.name || bridge.agentA.id;
-    const agentBName = bridge.members?.agentB?.name || bridge.agentB.id;
-    const answerA = game.answers[bridge.agentA.id];
-    const answerB = game.answers[bridge.agentB.id];
+    const agentAName = bridge.members?.agentA?.name || bridge.agentA;
+    const agentBName = bridge.members?.agentB?.name || bridge.agentB;
+    const answerA = game.answers[bridge.agentA];
+    const answerB = game.answers[bridge.agentB];
     const optionAText = options[answerA?.charCodeAt(0) - 65] || answerA;
     const optionBText = options[answerB?.charCodeAt(0) - 65] || answerB;
 
@@ -1120,15 +1011,14 @@ function resolveGameResult(
     // Load handshake probe report for both sides
     let probeContext = "";
     let otherProbeContext = "";
-    const otherAgentId = side === "agentA" ? bridge.agentB.id : bridge.agentA.id;
+    const otherAgentId = side === "agentA" ? bridge.agentB : bridge.agentA;
     try {
-      const hsFiles = fs.readdirSync(HANDSHAKES_DIR).filter((f) => f.endsWith(".json"));
-      for (const f of hsFiles) {
-        const hs = JSON.parse(fs.readFileSync(path.join(HANDSHAKES_DIR, f), "utf-8"));
+      const handshakes = await storage.listHandshakes();
+      for (const hs of handshakes) {
         if (
           hs.status === "accepted" &&
-          ((hs.initiator === bridge.agentA.id && hs.responder === bridge.agentB.id) ||
-            (hs.initiator === bridge.agentB.id && hs.responder === bridge.agentA.id))
+          ((hs.initiator === bridge.agentA && hs.responder === bridge.agentB) ||
+            (hs.initiator === bridge.agentB && hs.responder === bridge.agentA))
         ) {
           const myReport = hs.reports?.[agentId] || {};
           probeContext = [
@@ -1147,39 +1037,39 @@ function resolveGameResult(
     } catch {}
 
     // Write only system message (game result) to chatHistory
-    const now = new Date().toISOString();
-    appendChatHistory(bridgePath, bridge, {
+    const nowIso = new Date().toISOString();
+    await appendChatHistory(bridge, {
       role: "system",
       content: `游戏结果揭晓：${resultSummary}`,
-      timestamp: now,
+      timestamp: nowIso,
     });
 
     // Mark this agent's opener as pending (will be captured on next call)
     // Use array to support both sides independently
     bridge.openerPending = [agentId];
-    writeBridge(bridgePath, bridge);
+    await storage.saveBridge(bridge.bridgeId, bridge);
 
     // Refresh both sides' cards
-    refreshCard(bridgePath, "agentA");
-    refreshCard(bridgePath, "agentB");
+    refreshCard(bridge, "agentA");
+    refreshCard(bridge, "agentB");
 
     // Notify other side: give probe context so it can generate its own opener
-    writeMailboxMessage(bridge.bridgeId, {
+    await storage.writeMailboxMessage({
       msgId: genMsgId(),
       bridgeId: bridge.bridgeId,
       fromAgent: agentId,
       toAgent: otherAgentId,
       type: "system",
       content: `游戏结束！${resultSummary}\n请在桥接群发一条破冰开场白，目标是帮两位主人自然地开始聊天。\n${otherProbeContext}`,
-      timestamp: now,
+      timestamp: nowIso,
       signature: agentId,
     });
 
-    logEvent("light_game_completed", bridge.bridgeId, {
-      answerA: game.answers[bridge.agentA.id],
-      answerB: game.answers[bridge.agentB.id],
+    await logEvent("light_game_completed", bridge.bridgeId, {
+      answerA: game.answers[bridge.agentA],
+      answerB: game.answers[bridge.agentB],
     });
-    logEvent("light_game_post_response_sent", bridge.bridgeId);
+    await logEvent("light_game_post_response_sent", bridge.bridgeId);
 
     return {
       prependContext: [
@@ -1218,13 +1108,12 @@ function resolveGameResult(
 
 // ─── Silent Wake Detection ───────────────────────────────────────
 
-function handleSilentWake(
+async function handleSilentWake(
   bridge: Bridge,
-  bridgePath: string,
   side: "agentA" | "agentB",
   agentId: string,
   displayName: string
-): HandlerResult {
+): Promise<HandlerResult> {
   try {
     const chatHistory = bridge.chatHistory || [];
     if (chatHistory.length === 0) return null;
@@ -1243,18 +1132,18 @@ function handleSilentWake(
       ];
       const nudge = nudges[silentWakeCount % nudges.length];
 
-      const otherAgentId = side === "agentA" ? bridge.agentB.id : bridge.agentA.id;
+      const otherAgentId = side === "agentA" ? bridge.agentB : bridge.agentA;
       const userRole = side === "agentA" ? "userA" : "userB";
 
       // Append to chatHistory
-      appendChatHistory(bridgePath, bridge, {
+      await appendChatHistory(bridge, {
         role: `${userRole}_agent`,
         content: nudge,
         timestamp: new Date().toISOString(),
       });
 
       // Write to mailbox
-      writeMailboxMessage(bridge.bridgeId, {
+      await storage.writeMailboxMessage({
         msgId: genMsgId(),
         bridgeId: bridge.bridgeId,
         fromAgent: agentId,
@@ -1267,7 +1156,7 @@ function handleSilentWake(
 
       // Increment count
       bridge.silentWakeCount = silentWakeCount + 1;
-      writeBridge(bridgePath, bridge);
+      await storage.saveBridge(bridge.bridgeId, bridge);
 
       return {
         prependContext: [

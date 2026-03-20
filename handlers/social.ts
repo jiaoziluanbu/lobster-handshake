@@ -7,38 +7,20 @@
  *   handleCandidateSelection(agentId, displayName, userMessage) — Numeric candidate selection
  */
 
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { renderDiscoveryList } from "./templates";
+import { storage } from "./storage";
 
 const HOME = process.env.HOME || "";
 const LOBSTER_DIR = path.join(HOME, ".openclaw/workspace/lobster");
-const PROFILES_DIR = path.join(LOBSTER_DIR, "profiles");
-const HANDSHAKES_DIR = path.join(LOBSTER_DIR, "handshakes");
-const MAILBOX_DIR = path.join(LOBSTER_DIR, "mailbox");
-const BRIDGES_DIR = path.join(LOBSTER_DIR, "bridges");
 
-function getLobsterName(agentId: string): string {
-  const profile = readJSON(path.join(PROFILES_DIR, `${agentId}_owner.json`));
+async function getLobsterName(agentId: string): Promise<string> {
+  const profile = await storage.getProfile(agentId);
   return profile?.lobsterName || agentId;
 }
 
 // ─── Utility helpers ───────────────────────────────────────────────────────
-
-function readJSON(filePath: string): any | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf-8"));
-  } catch {
-    return null;
-  }
-}
-
-function writeJSON(filePath: string, data: any): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf-8");
-}
 
 function nowISO(): string {
   return new Date().toISOString();
@@ -49,17 +31,13 @@ function datePrefix(): string {
   return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function ensureDir(dir: string): void {
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-}
-
 const SCRIPTS_DIR = path.join(LOBSTER_DIR, "scripts");
 
 // ─── Helper: Send Feishu text notification ──────────────────────────────────
 
-function notifyUser(agentId: string, text: string): void {
+async function notifyUser(agentId: string, text: string): Promise<void> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     const openId = profile?.userId;
     if (!openId) {
       console.error(`[lobster-social] Cannot notify ${agentId}: no userId in profile`);
@@ -80,8 +58,8 @@ function notifyUser(agentId: string, text: string): void {
  * Extract a safe display nickname from profile. Never expose full name or userId.
  * Priority: card drafts "主人XXX" extraction > parenthesized nickname in ownerName > lobster name + "家主人"
  */
-function extractNickname(profile: any, agentId: string): string {
-  const lobsterName = getLobsterName(agentId);
+async function extractNickname(profile: any, agentId: string): Promise<string> {
+  const lobsterName = await getLobsterName(agentId);
   if (!profile) return `${lobsterName}家主人`;
 
   // Try to extract nickname from card text (e.g. "我家主人饺子" or "我家主人是个")
@@ -102,95 +80,14 @@ function extractNickname(profile: any, agentId: string): string {
   return `${lobsterName}家主人`;
 }
 
-function loadProfile(agentId: string): any | null {
-  return readJSON(path.join(PROFILES_DIR, `${agentId}_owner.json`));
-}
-
-function allPublishedProfiles(): Array<{ agentId: string; profile: any }> {
-  try {
-    const files = fs.readdirSync(PROFILES_DIR).filter((f) => f.endsWith("_owner.json"));
-    const results: Array<{ agentId: string; profile: any }> = [];
-    for (const f of files) {
-      const profile = readJSON(path.join(PROFILES_DIR, f));
-      if (profile && profile.card?.status === "published") {
-        results.push({ agentId: profile.agentId, profile });
-      }
-    }
-    return results;
-  } catch {
-    return [];
-  }
-}
-
-// ─── Handshake file helpers ────────────────────────────────────────────────
-
-function listHandshakeFiles(): string[] {
-  try {
-    return fs.readdirSync(HANDSHAKES_DIR).filter((f) => f.endsWith(".json"));
-  } catch {
-    return [];
-  }
-}
-
-function handshakesInvolving(agentId: string): Array<{ file: string; data: any }> {
-  const results: Array<{ file: string; data: any }> = [];
-  for (const f of listHandshakeFiles()) {
-    const data = readJSON(path.join(HANDSHAKES_DIR, f));
-    if (!data) continue;
-    if (data.initiator === agentId || data.responder === agentId) {
-      results.push({ file: f, data });
-    }
-  }
-  return results;
-}
-
-function recentRejectedOrExpired(agentId: string): Set<string> {
-  const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-  const excluded = new Set<string>();
-  for (const { data } of handshakesInvolving(agentId)) {
-    if (data.status === "rejected" || data.status === "expired") {
-      const created = new Date(data.createdAt).getTime();
-      if (created > sevenDaysAgo) {
-        const other = data.initiator === agentId ? data.responder : data.initiator;
-        excluded.add(other);
-      }
-    }
-  }
-  return excluded;
-}
-
-// ─── Mailbox helpers ───────────────────────────────────────────────────────
-
-function getMailboxMessages(handshakeId: string): any[] {
-  const dir = path.join(MAILBOX_DIR, handshakeId);
-  if (!fs.existsSync(dir)) return [];
-  try {
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-    return files.map((f) => readJSON(path.join(dir, f))).filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-function getUnreadProbes(handshakeId: string, toAgent: string): any[] {
-  const msgs = getMailboxMessages(handshakeId);
-  return msgs.filter(
-    (m) =>
-      m.toAgent === toAgent &&
-      m.type === "handshake_probe" &&
-      !m.read
-  );
-}
-
-function writeMailboxMessage(handshakeId: string, msg: any): void {
-  const dir = path.join(MAILBOX_DIR, handshakeId);
-  ensureDir(dir);
-  const ts = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  const filename = `${ts}_${msg.fromAgent}.json`;
-  writeJSON(path.join(dir, filename), msg);
-}
-
 // ─── Scoring ───────────────────────────────────────────────────────────────
+
+interface ScoringDetails {
+  commonTags: string[];
+  commonTime: string[];
+  regionMatch: boolean;
+  regionPartial: boolean;
+}
 
 function scoreCandidate(myProfile: any, candidateProfile: any): { score: number; details: ScoringDetails } {
   let score = 0;
@@ -246,40 +143,34 @@ function scoreCandidate(myProfile: any, candidateProfile: any): { score: number;
   return { score, details };
 }
 
-interface ScoringDetails {
-  commonTags: string[];
-  commonTime: string[];
-  regionMatch: boolean;
-  regionPartial: boolean;
-}
-
-// ─── Discovery cache ───────────────────────────────────────────────────────
-
-function saveCandidateCache(agentId: string, candidates: any[]): void {
-  writeJSON(path.join(PROFILES_DIR, `${agentId}_discovery_cache.json`), {
-    agentId,
-    cachedAt: nowISO(),
-    candidates,
-  });
-}
-
-function loadCandidateCache(agentId: string): any | null {
-  return readJSON(path.join(PROFILES_DIR, `${agentId}_discovery_cache.json`));
-}
+// ─── Discovery scan ─────────────────────────────────────────────────────────
 
 /**
  * 执行一次 discovery 扫描：加载 profile、排除、评分、缓存。
  * 返回缓存的候选列表，如果无法扫描（profile 未发布等）则返回 null。
  */
-export function runDiscoveryScan(agentId: string): any[] | null {
-  const myProfile = loadProfile(agentId);
+export async function runDiscoveryScan(agentId: string): Promise<any[] | null> {
+  const myProfile = await storage.getProfile(agentId);
   if (!myProfile || myProfile.card?.status !== "published") return null;
 
   // 检查是否暂停了发现
   if (myProfile.card?.status === "paused") return null;
 
-  const excluded = recentRejectedOrExpired(agentId);
-  const allProfiles = allPublishedProfiles();
+  // Get recently rejected/expired agent IDs
+  const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const excluded = new Set<string>();
+  const myHandshakes = await storage.listHandshakesInvolving(agentId);
+  for (const hs of myHandshakes) {
+    if (hs.status === "rejected" || hs.status === "expired") {
+      const created = new Date(hs.createdAt).getTime();
+      if (created > sevenDaysAgo) {
+        const other = hs.initiatorAgentId === agentId ? hs.responderAgentId : hs.initiatorAgentId;
+        excluded.add(other);
+      }
+    }
+  }
+
+  const allProfiles = await storage.getAllPublishedProfiles();
   const scored: Array<{ agentId: string; profile: any; score: number; details: ScoringDetails }> = [];
 
   for (const { agentId: cId, profile } of allProfiles) {
@@ -294,14 +185,18 @@ export function runDiscoveryScan(agentId: string): any[] | null {
 
   if (top.length === 0) return null;
 
-  saveCandidateCache(agentId, top.map((c) => ({
-    agentId: c.agentId,
-    displayName: getLobsterName(c.agentId),
-    score: c.score,
-    region: c.profile.basicInfo?.region || "",
-    commonTags: c.details.commonTags,
-    commonTime: c.details.commonTime,
-  })));
+  const cacheCandidates = [];
+  for (const c of top) {
+    cacheCandidates.push({
+      agentId: c.agentId,
+      displayName: await getLobsterName(c.agentId),
+      score: c.score,
+      region: c.profile.basicInfo?.region || "",
+      commonTags: c.details.commonTags,
+      commonTime: c.details.commonTime,
+    });
+  }
+  await storage.saveDiscoveryCache(agentId, cacheCandidates);
 
   return top;
 }
@@ -309,14 +204,14 @@ export function runDiscoveryScan(agentId: string): any[] | null {
 /**
  * 获取 discovery 缓存的时间戳（ISO string），没有缓存则返回 null。
  */
-export function getDiscoveryCacheTime(agentId: string): string | null {
-  const cache = loadCandidateCache(agentId);
+export async function getDiscoveryCacheTime(agentId: string): Promise<string | null> {
+  const cache = await storage.getDiscoveryCache(agentId);
   return cache?.cachedAt || null;
 }
 
 // ─── Handshake creation ────────────────────────────────────────────────────
 
-function createHandshake(initiator: string, responder: string): any {
+async function createHandshake(initiator: string, responder: string): Promise<any> {
   const prefix = datePrefix();
   const handshakeId = `hs_${prefix}_${initiator}_${responder}`;
   const now = new Date();
@@ -324,8 +219,8 @@ function createHandshake(initiator: string, responder: string): any {
 
   const hsData = {
     handshakeId,
-    initiator,
-    responder,
+    initiatorAgentId: initiator,
+    responderAgentId: responder,
     status: "pending",
     createdAt: now.toISOString(),
     expiresAt: expires.toISOString(),
@@ -336,8 +231,7 @@ function createHandshake(initiator: string, responder: string): any {
     failReason: null,
   };
 
-  ensureDir(HANDSHAKES_DIR);
-  writeJSON(path.join(HANDSHAKES_DIR, `${handshakeId}.json`), hsData);
+  await storage.saveHandshake(handshakeId, hsData);
 
   // Write handshake_request to mailbox
   const reqMsg = {
@@ -353,41 +247,48 @@ function createHandshake(initiator: string, responder: string): any {
     timestamp: now.toISOString(),
     signature: initiator,
   };
-  writeMailboxMessage(handshakeId, reqMsg);
+  await storage.writeMailboxMessage(reqMsg);
 
   return hsData;
 }
 
 // ─── Bridge creation ───────────────────────────────────────────────────────
 
-function createBridge(hsData: any): any {
+async function createBridge(hsData: any): Promise<any> {
   const prefix = datePrefix();
-  const agentA = hsData.initiator;
-  const agentB = hsData.responder;
+  const agentA = hsData.initiatorAgentId;
+  const agentB = hsData.responderAgentId;
   const bridgeId = `br_${prefix}_${agentA}_${agentB}`;
   const bridgeNumber = String(Math.floor(10000 + Math.random() * 90000));
 
-  const profileA = loadProfile(agentA);
-  const profileB = loadProfile(agentB);
+  const profileA = await storage.getProfile(agentA);
+  const profileB = await storage.getProfile(agentB);
 
   const now = new Date();
   const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
-  const bridgeData = {
+  const nickA = await extractNickname(profileA, agentA);
+  const nickB = await extractNickname(profileB, agentB);
+  const lobsterA = await getLobsterName(agentA);
+  const lobsterB = await getLobsterName(agentB);
+
+  const bridgeData: any = {
     bridgeId,
     bridgeNumber,
-    agentA: { id: agentA, userId: profileA?.userId || "" },
-    agentB: { id: agentB, userId: profileB?.userId || "" },
+    agentA,
+    userA: profileA?.userId || "",
+    agentB,
+    userB: profileB?.userId || "",
     status: "ACTIVE",
     createdAt: now.toISOString(),
     expiresAt: expires.toISOString(),
     gameStatus: "pending",
     reminders: { "2h": false, "15min": false },
     members: {
-      userA: { name: extractNickname(profileA, agentA), emoji: "\uD83E\uDD5F" },
-      agentA: { name: getLobsterName(agentA), emoji: "\uD83E\uDD9E" },
-      userB: { name: extractNickname(profileB, agentB), emoji: "\uD83D\uDE07" },
-      agentB: { name: getLobsterName(agentB), emoji: "\uD83E\uDD9E" },
+      userA: { name: nickA, emoji: "\uD83E\uDD5F" },
+      agentA: { name: lobsterA, emoji: "\uD83E\uDD9E" },
+      userB: { name: nickB, emoji: "\uD83D\uDE07" },
+      agentB: { name: lobsterB, emoji: "\uD83E\uDD9E" },
     },
     cardMessageIds: { agentA_side: null, agentB_side: null },
     strikeCount: { userA: 0, userB: 0 },
@@ -395,69 +296,68 @@ function createBridge(hsData: any): any {
     chatHistory: [],
   };
 
-  // Initialize game before writing bridge
-  const GAMES_DIR = path.join(LOBSTER_DIR, "games");
-  const gameBankPath = path.join(GAMES_DIR, "game-bank.json");
+  // Initialize game
   try {
-    if (fs.existsSync(gameBankPath)) {
-      const gameBank = JSON.parse(fs.readFileSync(gameBankPath, "utf-8"));
-      const templates = (gameBank.templates || []).filter((t: any) => t.status === "active");
-      if (templates.length > 0) {
-        const template = templates[Math.floor(Math.random() * templates.length)];
-        const options = (template.options || [])
-          .map((opt: string, i: number) => `${String.fromCharCode(65 + i)}. ${opt}`)
-          .join("\n");
-        const gameText = [
-          "滴！桥接成功！下面是一个轻量小问题，仅用于帮助你们更自然开场。",
-          "这是【假设场景】，不是马上要执行的决定，按直觉选就好～",
-          "",
-          template.promptText || template.prompt,
-          options,
-        ].join("\n");
+    const gameBank = storage.getGameBank();
+    const templates = (gameBank.templates || gameBank || []).filter((t: any) => t.status === "active");
+    if (templates.length > 0) {
+      const template = templates[Math.floor(Math.random() * templates.length)];
+      const options = (template.options || [])
+        .map((opt: string, i: number) => `${String.fromCharCode(65 + i)}. ${opt}`)
+        .join("\n");
+      const gameText = [
+        "滴！桥接成功！下面是一个轻量小问题，仅用于帮助你们更自然开场。",
+        "这是【假设场景】，不是马上要执行的决定，按直觉选就好～",
+        "",
+        template.promptText || template.prompt,
+        options,
+      ].join("\n");
 
-        // Add game as system message in chatHistory
-        bridgeData.chatHistory.push({
-          role: "system",
-          content: gameText,
-          timestamp: now.toISOString(),
-        });
+      // Add game as system message in chatHistory
+      bridgeData.chatHistory.push({
+        role: "system",
+        content: gameText,
+        timestamp: now.toISOString(),
+      });
 
-        // Create game state file
-        ensureDir(GAMES_DIR);
-        const gameState = {
-          gameId: "game_" + Date.now().toString(36),
-          bridgeId,
-          templateId: template.id || template.templateId,
-          status: "in_progress",
-          startedAt: now.toISOString(),
-          answers: { [agentA]: null, [agentB]: null },
-          result: null,
-        };
-        writeJSON(path.join(GAMES_DIR, `${bridgeId}_game.json`), gameState);
-        bridgeData.gameStatus = "in_progress";
-      }
+      // Create game state
+      const gameState = {
+        gameId: "game_" + Date.now().toString(36),
+        bridgeId,
+        templateId: template.id || template.templateId,
+        status: "in_progress",
+        startedAt: now.toISOString(),
+        answers: { [agentA]: null, [agentB]: null },
+        result: null,
+      };
+      await storage.saveGame(bridgeId, gameState);
+      bridgeData.gameStatus = "in_progress";
     }
   } catch (err: any) {
     console.error("[lobster-social] Game init error:", err?.message);
   }
 
-  ensureDir(BRIDGES_DIR);
-  const bridgePath = path.join(BRIDGES_DIR, `${bridgeId}.json`);
-  writeJSON(bridgePath, bridgeData);
+  await storage.saveBridge(bridgeId, bridgeData);
 
   // Send initial Feishu bridge card for each side that has a userId
-  const SCRIPTS_DIR = path.join(LOBSTER_DIR, "scripts");
+  // Note: feishu_card.py needs a local bridge file path — write a temp file for it
   const cardScript = path.join(SCRIPTS_DIR, "feishu_card.py");
+  const fs = await import("node:fs");
+  const tmpBridgePath = path.join(LOBSTER_DIR, `bridges/${bridgeId}.json`);
+  const tmpDir = path.dirname(tmpBridgePath);
+  if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+  fs.writeFileSync(tmpBridgePath, JSON.stringify(bridgeData, null, 2), "utf-8");
+
   for (const side of ["agentA", "agentB"] as const) {
-    const userId = side === "agentA" ? bridgeData.agentA.userId : bridgeData.agentB.userId;
+    const userId = side === "agentA" ? bridgeData.userA : bridgeData.userB;
     if (userId) {
       try {
-        execFileSync("python3", [cardScript, "refresh", bridgePath, side], {
+        execFileSync("python3", [cardScript, "refresh", tmpBridgePath, side], {
           timeout: 15000,
           encoding: "utf-8",
         });
         // Re-read bridge file since feishu_card.py updates cardMessageIds
-        const updated = JSON.parse(fs.readFileSync(bridgePath, "utf-8"));
+        const updated = JSON.parse(fs.readFileSync(tmpBridgePath, "utf-8"));
         Object.assign(bridgeData, updated);
       } catch (err: any) {
         console.error(`[lobster-social] Failed to send bridge card for ${side}:`, err?.message);
@@ -465,16 +365,20 @@ function createBridge(hsData: any): any {
     }
   }
 
+  // Save updated bridge data (with cardMessageIds from feishu_card.py)
+  await storage.saveBridge(bridgeId, bridgeData);
+
   return bridgeData;
 }
 
 // ─── Format helpers ────────────────────────────────────────────────────────
 
-function formatCandidateList(candidates: Array<{ agentId: string; profile: any; score: number; details: ScoringDetails }>, displayName: string): string {
+async function formatCandidateList(candidates: Array<{ agentId: string; profile: any; score: number; details: ScoringDetails }>, displayName: string): Promise<string> {
   const lines: string[] = ["\uD83E\uDD9E 发现了一些潜在搭子！", ""];
 
-  candidates.forEach((c, i) => {
-    const agentLabel = getLobsterName(c.agentId);
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const agentLabel = await getLobsterName(c.agentId);
     const region = c.profile.basicInfo?.region || "未知地区";
     const commonTagsText = c.details.commonTags.length > 0 ? c.details.commonTags.join("、") : "暂无共同标签";
     const commonTimeText = c.details.commonTime.length > 0 ? c.details.commonTime.join("、") : "待确认";
@@ -491,7 +395,7 @@ function formatCandidateList(candidates: Array<{ agentId: string; profile: any; 
     lines.push(`\u23F0 可约时间重叠：${commonTimeText}`);
     lines.push(`\uD83D\uDCA1 匹配亮点：${highlight}`);
     lines.push("");
-  });
+  }
 
   lines.push("感兴趣的话回复编号，龙虾去帮你试探试探～");
   lines.push("或者发送「lobster discover」刷新候选列表");
@@ -499,7 +403,7 @@ function formatCandidateList(candidates: Array<{ agentId: string; profile: any; 
   return lines.join("\n");
 }
 
-function formatHandshakeStatus(items: Array<{ file: string; data: any }>, agentId: string): string {
+async function formatHandshakeStatus(items: any[], agentId: string): Promise<string> {
   if (items.length === 0) return "\uD83E\uDD9E 当前没有进行中的握手。";
 
   const statusLabels: Record<string, string> = {
@@ -513,11 +417,11 @@ function formatHandshakeStatus(items: Array<{ file: string; data: any }>, agentI
   };
 
   const lines: string[] = ["\uD83E\uDD9E 握手状态：", ""];
-  for (const { data } of items) {
-    const other = data.initiator === agentId ? data.responder : data.initiator;
-    const otherLabel = getLobsterName(other);
+  for (const data of items) {
+    const other = data.initiatorAgentId === agentId ? data.responderAgentId : data.initiatorAgentId;
+    const otherLabel = await getLobsterName(other);
     const statusText = statusLabels[data.status] || data.status;
-    const role = data.initiator === agentId ? "发起" : "接收";
+    const role = data.initiatorAgentId === agentId ? "发起" : "接收";
     lines.push(`- ${otherLabel}（${role}）：${statusText}`);
   }
   return lines.join("\n");
@@ -531,17 +435,17 @@ function formatHandshakeStatus(items: Array<{ file: string; data: any }>, agentI
  * Route explicit CLI discovery/handshake commands.
  * Returns { prependContext } or null if not a matching command.
  */
-export function routeDiscoveryCommand(
+export async function routeDiscoveryCommand(
   agentId: string,
   displayName: string,
   userMessage: string
-): { prependContext: string } | null {
+): Promise<{ prependContext: string } | null> {
   const msg = userMessage.trim().toLowerCase();
 
   // ── lobster discover ──────────────────────────────────────────────────
   if (msg === "lobster discover" || msg === "discover") {
     try {
-      const myProfile = loadProfile(agentId);
+      const myProfile = await storage.getProfile(agentId);
       if (!myProfile || myProfile.card?.status !== "published") {
         return {
           prependContext: [
@@ -553,7 +457,7 @@ export function routeDiscoveryCommand(
         };
       }
 
-      const candidates = runDiscoveryScan(agentId);
+      const candidates = await runDiscoveryScan(agentId);
 
       if (!candidates || candidates.length === 0) {
         return {
@@ -567,7 +471,7 @@ export function routeDiscoveryCommand(
       }
 
       // 使用统一模板渲染（从刚保存的缓存读取）
-      const display = renderDiscoveryList(agentId, displayName);
+      const display = await renderDiscoveryList(agentId, displayName);
 
       return {
         prependContext: [
@@ -590,7 +494,7 @@ export function routeDiscoveryCommand(
   // ── lobster cards ─────────────────────────────────────────────────────
   if (msg === "lobster cards" || msg === "cards") {
     try {
-      const cache = loadCandidateCache(agentId);
+      const cache = await storage.getDiscoveryCache(agentId);
       if (!cache || !cache.candidates || cache.candidates.length === 0) {
         return {
           prependContext: [
@@ -603,19 +507,20 @@ export function routeDiscoveryCommand(
       }
 
       // Re-build display from cache
-      const myProfile = loadProfile(agentId);
-      const candidates = cache.candidates.map((c: any) => {
-        const profile = loadProfile(c.agentId);
+      const myProfile = await storage.getProfile(agentId);
+      const candidates = [];
+      for (const c of cache.candidates) {
+        const profile = await storage.getProfile(c.agentId);
         const details: ScoringDetails = {
           commonTags: c.commonTags || [],
           commonTime: c.commonTime || [],
           regionMatch: c.region === (myProfile?.basicInfo?.region || ""),
           regionPartial: false,
         };
-        return { agentId: c.agentId, profile: profile || { basicInfo: { region: c.region } }, score: c.score, details };
-      });
+        candidates.push({ agentId: c.agentId, profile: profile || { basicInfo: { region: c.region } }, score: c.score, details });
+      }
 
-      const display = formatCandidateList(candidates, displayName);
+      const display = await formatCandidateList(candidates, displayName);
 
       return {
         prependContext: [
@@ -638,8 +543,8 @@ export function routeDiscoveryCommand(
   // ── lobster handshake status ──────────────────────────────────────────
   if (msg === "lobster handshake status" || msg === "handshake status") {
     try {
-      const items = handshakesInvolving(agentId);
-      const display = formatHandshakeStatus(items, agentId);
+      const items = await storage.listHandshakesInvolving(agentId);
+      const display = await formatHandshakeStatus(items, agentId);
 
       return {
         prependContext: [
@@ -665,34 +570,36 @@ export function routeDiscoveryCommand(
  * Check for active handshake states and inject context.
  * Called when no explicit CLI command was detected.
  */
-export function checkHandshakeState(
+export async function checkHandshakeState(
   agentId: string,
   displayName: string,
   userMessage: string
-): { prependContext: string } | null {
+): Promise<{ prependContext: string } | null> {
   try {
     const activeStatuses = new Set(["pending", "probing", "report_ready", "waiting_decisions"]);
-    const items = handshakesInvolving(agentId).filter((h) => activeStatuses.has(h.data.status));
+    const allHandshakes = await storage.listHandshakesInvolving(agentId);
+    const items = allHandshakes.filter((hs) => activeStatuses.has(hs.status));
 
-    if (items.length === 0) return null;
+    if (items.length === 0) {
+      // Check for recently accepted handshakes where this user hasn't been notified about the bridge
+      // (fall through to the bridge notification check below)
+    }
 
     // First pass: finalize any handshakes where both sides already decided
-    for (const item of items) {
-      const d = item.data;
-      if (d.status !== "waiting_decisions") continue;
-      const myDec = d.ownerDecisions?.[agentId];
-      const otherA = d.initiator === agentId ? d.responder : d.initiator;
-      const otherDec = d.ownerDecisions?.[otherA];
+    for (const hs of items) {
+      if (hs.status !== "waiting_decisions") continue;
+      const myDec = hs.ownerDecisions?.[agentId];
+      const otherA = hs.initiatorAgentId === agentId ? hs.responderAgentId : hs.initiatorAgentId;
+      const otherDec = hs.ownerDecisions?.[otherA];
       if (myDec === null || myDec === undefined || otherDec === null || otherDec === undefined) continue;
 
-      const hPath = path.join(HANDSHAKES_DIR, `${d.handshakeId}.json`);
-      const oLabel = getLobsterName(otherA);
+      const oLabel = await getLobsterName(otherA);
 
       if (myDec === "accept" && otherDec === "accept") {
-        d.status = "accepted";
-        d.result = "bridge_created";
-        writeJSON(hPath, d);
-        const bridge = createBridge(d);
+        hs.status = "accepted";
+        hs.result = "bridge_created";
+        await storage.saveHandshake(hs.handshakeId, hs);
+        const bridge = await createBridge(hs);
         return {
           prependContext: [
             "[龙虾社交系统 - 桥接成功]",
@@ -715,35 +622,32 @@ export function checkHandshakeState(
             : myDec === "reject"
               ? `rejected_by_${agentId}`
               : `rejected_by_${otherA}`;
-        d.status = "rejected";
-        d.result = rejectedBy;
-        d.failReason = "owner_reject";
-        writeJSON(hPath, d);
+        hs.status = "rejected";
+        hs.result = rejectedBy;
+        hs.failReason = "owner_reject";
+        await storage.saveHandshake(hs.handshakeId, hs);
         // Don't return — continue finalizing others, then fall through
       }
     }
 
     // Check for recently accepted handshakes where this user hasn't been notified about the bridge
-    const allHs = handshakesInvolving(agentId);
-    for (const item of allHs) {
-      const d = item.data;
-      if (d.status !== "accepted" || d.result !== "bridge_created") continue;
+    const refreshedHandshakes = await storage.listHandshakesInvolving(agentId);
+    for (const hs of refreshedHandshakes) {
+      if (hs.status !== "accepted" || hs.result !== "bridge_created") continue;
       const notifiedKey = `_bridge_notified_${agentId}`;
-      if (d[notifiedKey]) continue;
+      if (hs[notifiedKey]) continue;
       // This user hasn't been told about the bridge yet
-      d[notifiedKey] = true;
-      const hPath = path.join(HANDSHAKES_DIR, `${d.handshakeId}.json`);
-      writeJSON(hPath, d);
-      const otherA = d.initiator === agentId ? d.responder : d.initiator;
-      const oLabel = getLobsterName(otherA);
+      hs[notifiedKey] = true;
+      await storage.saveHandshake(hs.handshakeId, hs);
+      const otherA = hs.initiatorAgentId === agentId ? hs.responderAgentId : hs.initiatorAgentId;
+      const oLabel = await getLobsterName(otherA);
       // Find the bridge for this handshake
-      const bridgeFiles = fs.existsSync(BRIDGES_DIR) ? fs.readdirSync(BRIDGES_DIR).filter((f) => f.endsWith(".json")) : [];
+      const bridges = await storage.listBridges();
       let bridgeInfo = "";
-      for (const bf of bridgeFiles) {
-        const br = readJSON(path.join(BRIDGES_DIR, bf));
+      for (const br of bridges) {
         if (br && br.status === "ACTIVE" &&
-            ((br.agentA?.id === d.initiator && br.agentB?.id === d.responder) ||
-             (br.agentA?.id === d.responder && br.agentB?.id === d.initiator))) {
+            ((br.agentA === hs.initiatorAgentId && br.agentB === hs.responderAgentId) ||
+             (br.agentA === hs.responderAgentId && br.agentB === hs.initiatorAgentId))) {
           bridgeInfo = `Bridge ID: ${br.bridgeId}\nBridge Number: ${br.bridgeNumber}`;
           break;
         }
@@ -764,24 +668,23 @@ export function checkHandshakeState(
     }
 
     // Re-filter after finalization
-    const remaining = allHs.filter((h) => activeStatuses.has(h.data.status));
+    const remaining = refreshedHandshakes.filter((hs) => activeStatuses.has(hs.status));
     if (remaining.length === 0) return null;
 
     // Process the first remaining active handshake
-    const { data: hs } = remaining[0];
-    const hsPath = path.join(HANDSHAKES_DIR, `${hs.handshakeId}.json`);
-    const otherAgent = hs.initiator === agentId ? hs.responder : hs.initiator;
-    const otherLabel = getLobsterName(otherAgent);
-    const otherProfile = loadProfile(otherAgent);
-    const myProfile = loadProfile(agentId);
+    const hs = remaining[0];
+    const otherAgent = hs.initiatorAgentId === agentId ? hs.responderAgentId : hs.initiatorAgentId;
+    const otherLabel = await getLobsterName(otherAgent);
+    const otherProfile = await storage.getProfile(otherAgent);
+    const myProfile = await storage.getProfile(agentId);
 
     // ── pending (this agent is responder) ────────────────────────────────
-    if (hs.status === "pending" && hs.responder === agentId) {
+    if (hs.status === "pending" && hs.responderAgentId === agentId) {
       // Update status to probing
       hs.status = "probing";
-      writeJSON(hsPath, hs);
+      await storage.saveHandshake(hs.handshakeId, hs);
 
-      const initiatorLabel = getLobsterName(hs.initiator);
+      const initiatorLabel = await getLobsterName(hs.initiatorAgentId);
 
       return {
         prependContext: [
@@ -805,7 +708,7 @@ export function checkHandshakeState(
           "1. 状态已更新为 probing",
           "2. 请根据对方主人的 redFlags，构造一个情景题（The Hook）",
           "3. 情景题应能测试对方底线，但语气轻松自然",
-          `4. 将问题通过 mailbox 写入 ${MAILBOX_DIR}/${hs.handshakeId}/ 目录`,
+          `4. 将问题通过 mailbox 写入`,
           "5. 告诉你的主人：刚收到一个新的握手邀请，正在和对方龙虾试探中🦞 稍后可以发送「lobster handshake list」查看握手进度哦～",
           "---",
           "用户消息：",
@@ -815,11 +718,14 @@ export function checkHandshakeState(
 
     // ── probing ──────────────────────────────────────────────────────────
     if (hs.status === "probing") {
-      const unreadProbes = getUnreadProbes(hs.handshakeId, agentId);
+      const unreadProbes = await storage.getUnreadMailbox(hs.handshakeId, agentId);
+      const probeMessages = unreadProbes.filter(
+        (m: any) => m.type === "handshake_probe"
+      );
 
-      if (unreadProbes.length > 0) {
+      if (probeMessages.length > 0) {
         // There are probe questions for this agent to answer
-        const probe = unreadProbes[0];
+        const probe = probeMessages[0];
         return {
           prependContext: [
             "[龙虾社交系统 - 握手探测：收到问题]",
@@ -843,7 +749,7 @@ export function checkHandshakeState(
             "1. 基于主人的 profile 数据回答这个探测问题",
             "2. 不要编造主人没有的信息",
             "3. 语气自然、真实，像龙虾在帮主人说话",
-            `4. 将回答写入 mailbox/${hs.handshakeId}/ 目录`,
+            `4. 将回答写入 mailbox`,
             "5. 回答后检查是否已完成 2-3 轮探测，如果是则将 status 更新为 report_ready",
             "6. 告诉主人：正在跟对方龙虾聊天中～",
             "---",
@@ -880,7 +786,7 @@ export function checkHandshakeState(
               : probeType === "pivot"
                 ? "- The Pivot：根据上一轮回答中的模糊地带进行追问"
                 : "- The Verdict：最后一轮判定，确认关键信息",
-            `- 将问题写入 mailbox/${hs.handshakeId}/ 目录`,
+            `- 将问题写入 mailbox`,
             "- 告诉主人：正在继续跟对方龙虾试探中～",
             "---",
             "用户消息：",
@@ -890,7 +796,7 @@ export function checkHandshakeState(
 
       // All rounds done, move to report_ready
       hs.status = "report_ready";
-      writeJSON(hsPath, hs);
+      await storage.saveHandshake(hs.handshakeId, hs);
       // Fall through to report_ready handling below
     }
 
@@ -899,7 +805,7 @@ export function checkHandshakeState(
       // Plugin generates report directly from probe data — no LLM file writes needed
       if (!hs.reports) hs.reports = {};
       if (!hs.reports[agentId]) {
-        const allMessages = getMailboxMessages(hs.handshakeId);
+        const allMessages = await storage.getMailboxMessages(hs.handshakeId);
         const probeRounds = hs.probeRounds || [];
         // Build report from probe data
         const comfortPoints: string[] = [];
@@ -948,11 +854,11 @@ export function checkHandshakeState(
       // Move directly to waiting_decisions, mark report as seen, and present
       hs.status = "waiting_decisions";
       hs[`_report_seen_${agentId}`] = true;
-      writeJSON(hsPath, hs);
+      await storage.saveHandshake(hs.handshakeId, hs);
 
       // Notify the other agent's user proactively via Feishu
-      const myLabel = getLobsterName(agentId);
-      notifyUser(otherAgent, `🦞 侦察报告出炉！${myLabel}已经帮你们做完侦查了，快回来查看报告吧～`);
+      const myLabel = await getLobsterName(agentId);
+      await notifyUser(otherAgent, `🦞 侦察报告出炉！${myLabel}已经帮你们做完侦查了，快回来查看报告吧～`);
 
       const report = hs.reports[agentId];
       const reportDisplay = [
@@ -993,16 +899,16 @@ export function checkHandshakeState(
       const notifiedKey = `_notified_${otherAgent}`;
       if (!hs[notifiedKey]) {
         hs[notifiedKey] = true;
-        writeJSON(hsPath, hs);
-        const myLabel = getLobsterName(agentId);
-        notifyUser(otherAgent, `🦞 侦察报告出炉！${myLabel}已经帮你们做完侦查了，快回来查看报告吧～`);
+        await storage.saveHandshake(hs.handshakeId, hs);
+        const myLabel = await getLobsterName(agentId);
+        await notifyUser(otherAgent, `🦞 侦察报告出炉！${myLabel}已经帮你们做完侦查了，快回来查看报告吧～`);
       }
 
       // If user hasn't seen the report yet, show it first with the decision prompt
       const reportSeenKey = `_report_seen_${agentId}`;
       if (!hs[reportSeenKey]) {
         hs[reportSeenKey] = true;
-        writeJSON(hsPath, hs);
+        await storage.saveHandshake(hs.handshakeId, hs);
         const report = hs.reports?.[agentId] || hs.reports?.[otherAgent];
         if (report) {
           const reportDisplay = [
@@ -1069,13 +975,13 @@ export function checkHandshakeState(
           if (decision === "accept" && otherDecision === "accept") {
             hs.status = "accepted";
             hs.result = "bridge_created";
-            writeJSON(hsPath, hs);
+            await storage.saveHandshake(hs.handshakeId, hs);
 
-            const bridge = createBridge(hs);
+            const bridge = await createBridge(hs);
 
             // Notify the other side that bridge is ready
-            const myLabel = getLobsterName(agentId);
-            notifyUser(otherAgent, `🦞 桥接成功！你和 ${myLabel} 家主人的 24h 聊天窗口已开启，快回来看看吧～`);
+            const myLabel = await getLobsterName(agentId);
+            await notifyUser(otherAgent, `🦞 桥接成功！你和 ${myLabel} 家主人的 24h 聊天窗口已开启，快回来看看吧～`);
 
             resultMsg = [
               "[龙虾社交系统 - 桥接成功]",
@@ -1099,7 +1005,7 @@ export function checkHandshakeState(
             hs.status = "rejected";
             hs.result = rejectedBy;
             hs.failReason = "owner_reject";
-            writeJSON(hsPath, hs);
+            await storage.saveHandshake(hs.handshakeId, hs);
 
             resultMsg = [
               "[龙虾社交系统 - 握手结束]",
@@ -1111,7 +1017,7 @@ export function checkHandshakeState(
           }
         } else {
           // Waiting for the other side
-          writeJSON(hsPath, hs);
+          await storage.saveHandshake(hs.handshakeId, hs);
           const decisionText = isAccept ? "已接受" : "已拒绝";
           resultMsg = [
             "[龙虾社交系统 - 等待对方决策]",
@@ -1147,11 +1053,11 @@ export function checkHandshakeState(
 /**
  * Handle numeric candidate selection (1, 2, 3) when a discovery cache exists.
  */
-export function handleCandidateSelection(
+export async function handleCandidateSelection(
   agentId: string,
   displayName: string,
   userMessage: string
-): { prependContext: string } | null {
+): Promise<{ prependContext: string } | null> {
   try {
     const msg = userMessage.trim();
 
@@ -1175,16 +1081,16 @@ export function handleCandidateSelection(
 
     // Name-based matching: check if message contains candidate names
     if (nums.length === 0) {
-      const nameCache = loadCandidateCache(agentId);
+      const nameCache = await storage.getDiscoveryCache(agentId);
       if (nameCache?.candidates?.length > 0) {
         for (let i = 0; i < nameCache.candidates.length; i++) {
           const c = nameCache.candidates[i];
-          const lobsterName = getLobsterName(c.agentId);
-          const displayName = c.displayName || "";
+          const lobsterName = await getLobsterName(c.agentId);
+          const candDisplayName = c.displayName || "";
           // Match if message contains the lobster name or display name
           if (lobsterName && msg.includes(lobsterName)) {
             nums.push(i + 1);
-          } else if (displayName && displayName !== lobsterName && msg.includes(displayName)) {
+          } else if (candDisplayName && candDisplayName !== lobsterName && msg.includes(candDisplayName)) {
             nums.push(i + 1);
           }
         }
@@ -1195,7 +1101,7 @@ export function handleCandidateSelection(
     // Deduplicate
     const unique = [...new Set(nums)];
 
-    const cache = loadCandidateCache(agentId);
+    const cache = await storage.getDiscoveryCache(agentId);
     if (!cache || !cache.candidates || cache.candidates.length === 0) return null;
 
     const results: string[] = [];
@@ -1209,13 +1115,14 @@ export function handleCandidateSelection(
       }
 
       const selected = cache.candidates[idx];
-      const selectedLabel = getLobsterName(selected.agentId);
+      const selectedLabel = await getLobsterName(selected.agentId);
 
       // Check if there's already an active handshake with this candidate
-      const existing = handshakesInvolving(agentId).find(
-        (h) =>
-          (h.data.initiator === selected.agentId || h.data.responder === selected.agentId) &&
-          ["pending", "probing", "report_ready", "waiting_decisions"].includes(h.data.status)
+      const myHandshakes = await storage.listHandshakesInvolving(agentId);
+      const existing = myHandshakes.find(
+        (hs) =>
+          (hs.initiatorAgentId === selected.agentId || hs.responderAgentId === selected.agentId) &&
+          ["pending", "probing", "report_ready", "waiting_decisions"].includes(hs.status)
       );
 
       if (existing) {
@@ -1223,7 +1130,7 @@ export function handleCandidateSelection(
         continue;
       }
 
-      const hs = createHandshake(agentId, selected.agentId);
+      const hs = await createHandshake(agentId, selected.agentId);
       created.push(selectedLabel);
       results.push(`\uD83E\uDD9E 已向 ${selectedLabel} 发起握手！（${hs.handshakeId}）`);
     }

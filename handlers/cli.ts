@@ -7,8 +7,10 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as os from "node:os";
 import { execFileSync } from "node:child_process";
 import { renderHelp, renderHandshakeList, renderBridgeDetail, renderBridgeHistory } from "./templates";
+import { storage } from "./storage";
 
 const HOME = process.env.HOME || "";
 const PROFILES_DIR = path.join(HOME, ".openclaw/workspace/lobster/profiles");
@@ -16,9 +18,9 @@ const LOBSTER_DIR = path.join(HOME, ".openclaw/workspace/lobster");
 
 type HandlerResult = { prependContext: string } | null;
 
-// ─── Helpers ──────────────────────────────────────────────
+// ─── Local-only file helpers ──────────────────────────────
 
-function readJson(filePath: string): any | null {
+function readLocalJson(filePath: string): any | null {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf-8"));
   } catch {
@@ -26,7 +28,7 @@ function readJson(filePath: string): any | null {
   }
 }
 
-function writeJson(filePath: string, data: any): boolean {
+function writeLocalJson(filePath: string, data: any): boolean {
   try {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -66,33 +68,11 @@ function wrapLlmInteraction(title: string, instructions: string, currentData: st
   };
 }
 
-function loadProfile(agentId: string): any | null {
-  return readJson(path.join(PROFILES_DIR, `${agentId}_owner.json`));
-}
-
-function saveProfile(agentId: string, profile: any): boolean {
-  return writeJson(path.join(PROFILES_DIR, `${agentId}_owner.json`), profile);
-}
-
-function findActiveBridges(agentId: string): any[] {
-  const bridgesDir = path.join(LOBSTER_DIR, "bridges");
-  const results: any[] = [];
-  try {
-    const files = fs.readdirSync(bridgesDir).filter((f) => f.endsWith(".json"));
-    for (const f of files) {
-      try {
-        const bridge = readJson(path.join(bridgesDir, f));
-        if (
-          bridge &&
-          bridge.status === "ACTIVE" &&
-          (bridge.agentA?.id === agentId || bridge.agentB?.id === agentId)
-        ) {
-          results.push(bridge);
-        }
-      } catch {}
-    }
-  } catch {}
-  return results;
+/** Write bridge data to a temp file for feishu_card.py script consumption. */
+function writeBridgeTemp(bridge: any): string {
+  const tmpPath = path.join(os.tmpdir(), `lobster_bridge_${bridge.bridgeId}.json`);
+  fs.writeFileSync(tmpPath, JSON.stringify(bridge, null, 2));
+  return tmpPath;
 }
 
 // ─── Command Handlers ─────────────────────────────────────
@@ -100,9 +80,9 @@ function findActiveBridges(agentId: string): any[] {
 /**
  * lobster card show — 展示名片
  */
-export function handleCardShow(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleCardShow(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     if (!profile || !profile.card?.finalText) {
       return wrapDisplay("名片查看", "还没有名片，发送「lobster card edit」创建一张吧～");
     }
@@ -126,9 +106,9 @@ export function handleCardShow(agentId: string, displayName: string, userMessage
 /**
  * lobster card edit — 编辑名片（需要 LLM 交互）
  */
-export function handleCardEdit(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleCardEdit(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     const currentCard = profile?.card?.finalText || "（暂无名片）";
     const instructions = [
       "用户想要编辑自己的龙虾名片。",
@@ -154,23 +134,21 @@ export function handleCardEdit(agentId: string, displayName: string, userMessage
 /**
  * lobster pause — 暂停搜索
  */
-export function handlePause(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handlePause(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     if (!profile) {
       return wrapDisplay("暂停搜索", "还没有创建名片，无法暂停。");
     }
     profile.card = profile.card || {};
     profile.card.status = "paused";
-    if (saveProfile(agentId, profile)) {
-      return wrapDisplay("暂停搜索", [
-        "⏸️ 已暂停龙虾社交搜索",
-        "",
-        "你的名片暂时不会出现在匹配池中。",
-        "发送「lobster resume」可以随时恢复。",
-      ].join("\n"));
-    }
-    return wrapDisplay("暂停搜索", "操作失败，请稍后再试。");
+    await storage.saveProfile(agentId, profile);
+    return wrapDisplay("暂停搜索", [
+      "⏸️ 已暂停龙虾社交搜索",
+      "",
+      "你的名片暂时不会出现在匹配池中。",
+      "发送「lobster resume」可以随时恢复。",
+    ].join("\n"));
   } catch (err: any) {
     console.error("[lobster-cli] pause error:", err?.message);
     return wrapDisplay("暂停搜索", "操作失败，请稍后再试。");
@@ -180,23 +158,21 @@ export function handlePause(agentId: string, displayName: string, userMessage: s
 /**
  * lobster resume — 恢复搜索
  */
-export function handleResume(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleResume(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     if (!profile) {
       return wrapDisplay("恢复搜索", "还没有创建名片，无法恢复。");
     }
     profile.card = profile.card || {};
     profile.card.status = "published";
-    if (saveProfile(agentId, profile)) {
-      return wrapDisplay("恢复搜索", [
-        "▶️ 已恢复龙虾社交搜索",
-        "",
-        "你的名片已重新上线，开始匹配中～",
-        "发送「lobster pause」可以再次暂停。",
-      ].join("\n"));
-    }
-    return wrapDisplay("恢复搜索", "操作失败，请稍后再试。");
+    await storage.saveProfile(agentId, profile);
+    return wrapDisplay("恢复搜索", [
+      "▶️ 已恢复龙虾社交搜索",
+      "",
+      "你的名片已重新上线，开始匹配中～",
+      "发送「lobster pause」可以再次暂停。",
+    ].join("\n"));
   } catch (err: any) {
     console.error("[lobster-cli] resume error:", err?.message);
     return wrapDisplay("恢复搜索", "操作失败，请稍后再试。");
@@ -206,9 +182,9 @@ export function handleResume(agentId: string, displayName: string, userMessage: 
 /**
  * lobster traits — 查看我对主人的理解
  */
-export function handleTraits(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleTraits(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     if (!profile) {
       return wrapDisplay("社交画像", "还没有创建档案，请先完成 Onboard。");
     }
@@ -221,9 +197,9 @@ export function handleTraits(agentId: string, displayName: string, userMessage: 
     const companionLabel = sp.companionType?.label || "未设置";
     const activityLabel = sp.activityPreference?.label || "未设置";
 
-    // 读取进化记录
+    // 读取进化记录（local-only）
     const evolutionPath = path.join(PROFILES_DIR, `${agentId}_evolution.json`);
-    const evolution = readJson(evolutionPath);
+    const evolution = readLocalJson(evolutionPath);
     let evolutionLines: string[] = [];
     if (Array.isArray(evolution) && evolution.length > 0) {
       const recent = evolution.slice(-3);
@@ -259,9 +235,9 @@ export function handleTraits(agentId: string, displayName: string, userMessage: 
 /**
  * lobster traits edit — 编辑社交偏好（需要 LLM 交互）
  */
-export function handleTraitsEdit(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleTraitsEdit(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const profile = loadProfile(agentId);
+    const profile = await storage.getProfile(agentId);
     const sp = profile?.socialPreferences || {};
 
     const instructions = [
@@ -291,12 +267,12 @@ export function handleTraitsEdit(agentId: string, displayName: string, userMessa
 }
 
 /**
- * lobster traits review — 审核待定记忆
+ * lobster traits review — 审核待定记忆（local-only）
  */
-export function handleTraitsReview(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleTraitsReview(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
     const pendingPath = path.join(PROFILES_DIR, `${agentId}_pending_traits.json`);
-    const pending = readJson(pendingPath);
+    const pending = readLocalJson(pendingPath);
 
     if (!pending || !Array.isArray(pending) || pending.length === 0) {
       return wrapDisplay("待定记忆审核", [
@@ -338,9 +314,9 @@ export function handleTraitsReview(agentId: string, displayName: string, userMes
 }
 
 /**
- * lobster tune "..." — 风格调整（需要 LLM 交互）
+ * lobster tune "..." — 风格调整（local-only style file + LLM 交互）
  */
-export function handleTune(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleTune(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
     // 提取引号中的内容
     const quoteMatch = userMessage.match(/tune\s+["""](.+?)["""]/i)
@@ -356,9 +332,9 @@ export function handleTune(agentId: string, displayName: string, userMessage: st
       ].join("\n"));
     }
 
-    // 读取现有 style
+    // 读取现有 style（local-only）
     const stylePath = path.join(PROFILES_DIR, `${agentId}_style.json`);
-    const existingStyle = readJson(stylePath) || { instructions: [] };
+    const existingStyle = readLocalJson(stylePath) || { instructions: [] };
 
     const instructions = [
       "用户给龙虾设置了一条新的风格指令。",
@@ -377,10 +353,10 @@ export function handleTune(agentId: string, displayName: string, userMessage: st
         : "（无）",
     ].join("\n");
 
-    // 直接保存 style instruction
+    // 直接保存 style instruction（local-only）
     existingStyle.instructions.push(instruction);
     existingStyle.updatedAt = new Date().toISOString();
-    writeJson(stylePath, existingStyle);
+    writeLocalJson(stylePath, existingStyle);
 
     return wrapLlmInteraction("风格调整", instructions, currentData);
   } catch (err: any) {
@@ -392,9 +368,19 @@ export function handleTune(agentId: string, displayName: string, userMessage: st
 /**
  * lobster unban — 解除对方的拉黑计数
  */
-export function handleUnban(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleUnban(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const activeBridges = findActiveBridges(agentId);
+    const result = await storage.findActiveBridge(agentId);
+    if (!result) {
+      return wrapDisplay("解除警告", "当前没有进行中的桥接，无需解除。");
+    }
+
+    // findActiveBridge returns only one; collect all active bridges for this agent
+    const allBridges = await storage.listBridges();
+    const activeBridges = allBridges.filter(
+      (b) => b.status === "ACTIVE" && (b.agentA === agentId || b.agentB === agentId)
+    );
+
     if (activeBridges.length === 0) {
       return wrapDisplay("解除警告", "当前没有进行中的桥接，无需解除。");
     }
@@ -404,9 +390,8 @@ export function handleUnban(agentId: string, displayName: string, userMessage: s
 
     for (const bridge of activeBridges) {
       const bridgeId = bridge.bridgeId;
-      const isA = bridge.agentA?.id === agentId;
+      const isA = bridge.agentA === agentId;
       const otherUserKey = isA ? "userB" : "userA";
-      const otherAgentId = isA ? bridge.agentB?.id : bridge.agentA?.id;
 
       const sc = bridge.strikeCount || { userA: 0, userB: 0 };
       const otherStrike = sc[otherUserKey] || 0;
@@ -414,11 +399,9 @@ export function handleUnban(agentId: string, displayName: string, userMessage: s
       if (otherStrike > 0) {
         sc[otherUserKey] = 0;
         bridge.strikeCount = sc;
-        const bridgePath = path.join(LOBSTER_DIR, "bridges", `${bridgeId}.json`);
-        if (writeJson(bridgePath, bridge)) {
-          unbannedCount++;
-          details.push(`- 桥接 ${bridgeId}: ${otherUserKey} strikeCount ${otherStrike} → 0`);
-        }
+        await storage.saveBridge(bridgeId, bridge);
+        unbannedCount++;
+        details.push(`- 桥接 ${bridgeId}: ${otherUserKey} strikeCount ${otherStrike} → 0`);
       } else {
         details.push(`- 桥接 ${bridgeId}: 无需重置（strikeCount = 0）`);
       }
@@ -444,35 +427,30 @@ export function handleUnban(agentId: string, displayName: string, userMessage: s
 /**
  * lobster chat — 龙虾自动聊天，龙虾和对面龙虾对话 3-5 回合
  */
-export function handleLobsterChat(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleLobsterChat(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const activeBridges = findActiveBridges(agentId);
-    if (activeBridges.length === 0) {
+    const result = await storage.findActiveBridge(agentId);
+    if (!result) {
       return wrapDisplay("龙虾聊天", "当前没有进行中的桥接，无法发起龙虾聊天。");
     }
 
-    const bridge = activeBridges[0];
+    const bridge = result.bridge;
     const bridgeId = bridge.bridgeId;
-    const bp = path.join(LOBSTER_DIR, "bridges", `${bridgeId}.json`);
-    const bridgeData = readJson(bp);
-    if (!bridgeData) {
-      return wrapDisplay("龙虾聊天", "读取桥接数据失败。");
-    }
 
     // Already pending?
-    if (bridgeData.lobsterChatPending) {
+    if (bridge.lobsterChatPending) {
       return wrapDisplay("龙虾聊天", "龙虾聊天已经在进行中，发条消息到群里就能看到啦～");
     }
 
-    const isA = bridge.agentA?.id === agentId;
-    const members = bridgeData.members || {};
+    const isA = bridge.agentA === agentId;
+    const members = bridge.members || {};
     const myAgent = isA ? members.agentA : members.agentB;
     const otherAgent = isA ? members.agentB : members.agentA;
     const myUser = isA ? members.userA : members.userB;
     const otherUser = isA ? members.userB : members.userA;
 
     // Read recent chatHistory for context
-    const history = bridgeData.chatHistory || [];
+    const history = bridge.chatHistory || [];
     const recentMsgs = history.slice(-5).map((m: any) => {
       const roleName = m.role === "userA" ? (members.userA?.name || "用户A")
         : m.role === "userB" ? (members.userB?.name || "用户B")
@@ -483,8 +461,8 @@ export function handleLobsterChat(agentId: string, displayName: string, userMess
     });
 
     // Set pending flag
-    bridgeData.lobsterChatPending = agentId;
-    writeJson(bp, bridgeData);
+    bridge.lobsterChatPending = agentId;
+    await storage.saveBridge(bridgeId, bridge);
 
     const rounds = 3 + Math.floor(Math.random() * 3); // 3-5 rounds
     const myName = myAgent?.name || displayName;
@@ -529,9 +507,12 @@ export function handleLobsterChat(agentId: string, displayName: string, userMess
 /**
  * lobster sos — 紧急求助，发送借口消息
  */
-export function handleSos(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleSos(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const activeBridges = findActiveBridges(agentId);
+    const allBridges = await storage.listBridges();
+    const activeBridges = allBridges.filter(
+      (b) => b.status === "ACTIVE" && (b.agentA === agentId || b.agentB === agentId)
+    );
     if (activeBridges.length === 0) {
       return wrapDisplay("SOS 紧急求助", "当前没有进行中的桥接，无需 SOS。");
     }
@@ -541,16 +522,15 @@ export function handleSos(agentId: string, displayName: string, userMessage: str
     let sosMode: "excuse" | "pivot" = "excuse";
     let recentContext: string[] = [];
     const firstBridge = activeBridges[0];
-    const firstBridgePath = path.join(LOBSTER_DIR, "bridges", `${firstBridge.bridgeId}.json`);
-    try {
-      const bridgeData = readJson(firstBridgePath);
-      const history = bridgeData?.chatHistory || [];
+    const bridgeData = await storage.getBridge(firstBridge.bridgeId);
+    if (bridgeData) {
+      const history = bridgeData.chatHistory || [];
       if (history.length >= 2) {
         const lastEntry = history[history.length - 1];
         const lastTime = new Date(lastEntry.timestamp).getTime();
         const timeSinceLastMsg = Date.now() - lastTime;
-        // If last message was within 5 minutes, use topic pivot
-        if (timeSinceLastMsg < 5 * 60 * 1000) {
+        // If last message was within 30 minutes, use topic pivot
+        if (timeSinceLastMsg < 30 * 60 * 1000) {
           sosMode = "pivot";
           const recentMsgs = history.slice(-5);
           recentContext = recentMsgs.map((m: any) => {
@@ -560,7 +540,7 @@ export function handleSos(agentId: string, displayName: string, userMessage: str
           });
         }
       }
-    } catch {}
+    }
 
     // Build SOS message based on mode
     const excuses = [
@@ -568,31 +548,55 @@ export function handleSos(agentId: string, displayName: string, userMessage: str
       "不好意思！我家主人刚被老板临时拉去开会了，龙虾先帮他顶着～",
       "突发状况！我家主人的猫把键盘踩了，我先帮他收拾残局...",
     ];
-    const pivots = [
-      "哈哈说起来，你们平时周末一般怎么安排呀？",
-      "诶对了，最近有没有发现什么好吃的店？突然好奇～",
-      "哈哈换个话题～你们最近在追什么剧或者看什么书呀？",
-      "话说回来，你们平时喜欢去哪儿溜达呀？",
-      "突然好奇，你们有没有什么特别的爱好？",
-    ];
-    const sosText = sosMode === "pivot"
-      ? pivots[Math.floor(Math.random() * pivots.length)]
-      : excuses[Math.floor(Math.random() * excuses.length)];
+    // Pivot 模式：交给 LLM 根据上下文生成承上启下的转场
+    // 设置 openerPending 让 bridge.ts 在下次调用时捕获 LLM 输出并写入 chatHistory/mailbox
+    if (sosMode === "pivot") {
+      if (bridgeData) {
+        const existing = Array.isArray(bridgeData.openerPending)
+          ? bridgeData.openerPending
+          : bridgeData.openerPending ? [bridgeData.openerPending] : [];
+        if (!existing.includes(agentId)) existing.push(agentId);
+        bridgeData.openerPending = existing;
+        await storage.saveBridge(bridgeData.bridgeId, bridgeData);
+      }
+
+      return {
+        prependContext: [
+          "[龙虾社交系统 - SOS 话题转移]",
+          "主人触发了 SOS，需要你帮忙自然地转移话题。",
+          "",
+          "最近聊天记录：",
+          ...recentContext,
+          "",
+          "要求：",
+          "- 根据上面的聊天内容，自然地承上启下转到一个新话题",
+          "- 不要生硬地切换，要像是聊着聊着自然想到的",
+          "- 1-2 句话，口语化",
+          "- 你的回复会被自动发送到桥接群",
+          "",
+          "输出格式：",
+          `🦞${displayName}：{转场内容}`,
+          "━━━━━━━━━━━━━━━━━━",
+          "本条消息已发送至龙虾群～",
+          "---",
+          "用户消息：",
+        ].join("\n"),
+      };
+    }
+
+    const sosText = excuses[Math.floor(Math.random() * excuses.length)];
     const now = new Date().toISOString();
     const bridgeResults: string[] = [];
 
     for (const bridge of activeBridges) {
       const bridgeId = bridge.bridgeId;
-      const otherAgentId = bridge.agentA?.id === agentId
-        ? bridge.agentB?.id
-        : bridge.agentA?.id;
-      const agentRole = bridge.agentA?.id === agentId ? "agentA" : "agentB";
+      const otherAgentId = bridge.agentA === agentId
+        ? bridge.agentB
+        : bridge.agentA;
+      const agentRole = bridge.agentA === agentId ? "agentA" : "agentB";
 
-      // 1. Write to mailbox
+      // 1. Write to mailbox (Supabase)
       try {
-        const mailboxDir = path.join(LOBSTER_DIR, "mailbox", bridgeId);
-        if (!fs.existsSync(mailboxDir)) fs.mkdirSync(mailboxDir, { recursive: true });
-
         const mailboxMsg = {
           msgId: `msg_${Date.now()}`,
           bridgeId,
@@ -603,36 +607,37 @@ export function handleSos(agentId: string, displayName: string, userMessage: str
           timestamp: now,
           signature: agentId,
         };
-        const msgFile = path.join(mailboxDir, `${mailboxMsg.msgId}.json`);
-        writeJson(msgFile, mailboxMsg);
+        await storage.writeMailboxMessage(mailboxMsg);
       } catch (err: any) {
         console.error(`[lobster-cli] SOS mailbox write error for ${bridgeId}:`, err?.message);
       }
 
       // 2. Append to bridge chatHistory
       try {
-        const bp = path.join(LOBSTER_DIR, "bridges", `${bridgeId}.json`);
-        const bridgeData = readJson(bp);
-        if (bridgeData) {
-          if (!Array.isArray(bridgeData.chatHistory)) bridgeData.chatHistory = [];
-          bridgeData.chatHistory.push({
+        const bd = await storage.getBridge(bridgeId);
+        if (bd) {
+          if (!Array.isArray(bd.chatHistory)) bd.chatHistory = [];
+          bd.chatHistory.push({
             role: agentRole,
             content: sosText,
             timestamp: now,
           });
-          writeJson(bp, bridgeData);
+          await storage.saveBridge(bridgeId, bd);
         }
       } catch (err: any) {
         console.error(`[lobster-cli] SOS chatHistory write error for ${bridgeId}:`, err?.message);
       }
 
-      // 3. Refresh bridge card
+      // 3. Refresh bridge card (via temp file for feishu_card.py)
       try {
-        const bp = path.join(LOBSTER_DIR, "bridges", `${bridgeId}.json`);
-        const sd = bridge.agentA?.id === agentId ? "agentA" : "agentB";
-        const otherSd = sd === "agentA" ? "agentB" : "agentA";
-        execFileSync("python3", [path.join(LOBSTER_DIR, "scripts", "feishu_card.py"), "refresh", bp, sd], { timeout: 10000 });
-        execFileSync("python3", [path.join(LOBSTER_DIR, "scripts", "feishu_card.py"), "refresh", bp, otherSd], { timeout: 10000 });
+        const bd = await storage.getBridge(bridgeId);
+        if (bd) {
+          const tmpPath = writeBridgeTemp(bd);
+          const sd = bridge.agentA === agentId ? "agentA" : "agentB";
+          const otherSd = sd === "agentA" ? "agentB" : "agentA";
+          execFileSync("python3", [path.join(LOBSTER_DIR, "scripts", "feishu_card.py"), "refresh", tmpPath, sd], { timeout: 10000 });
+          execFileSync("python3", [path.join(LOBSTER_DIR, "scripts", "feishu_card.py"), "refresh", tmpPath, otherSd], { timeout: 10000 });
+        }
       } catch {}
 
       bridgeResults.push(`- 桥接 ${bridgeId}: 已发送`);
@@ -664,9 +669,12 @@ export function handleSos(agentId: string, displayName: string, userMessage: str
 /**
  * lobster bridge — 查看当前桥接状态
  */
-export function handleBridge(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleBridge(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
-    const activeBridges = findActiveBridges(agentId);
+    const allBridges = await storage.listBridges();
+    const activeBridges = allBridges.filter(
+      (b) => b.status === "ACTIVE" && (b.agentA === agentId || b.agentB === agentId)
+    );
     if (activeBridges.length === 0) {
       return wrapDisplay("桥接状态", "当前没有进行中的桥接。");
     }
@@ -674,14 +682,14 @@ export function handleBridge(agentId: string, displayName: string, userMessage: 
     // 只有一个活跃桥接时，直接跳到详情视图（用户说"打开桥接群"就是想看详情）
     if (activeBridges.length === 1) {
       const bn = activeBridges[0].bridgeNumber || activeBridges[0].bridgeId;
-      const detail = renderBridgeDetail(agentId, String(bn));
+      const detail = await renderBridgeDetail(agentId, String(bn));
       if (detail) return wrapDisplay("桥接群详情", detail);
     }
 
     const sections: string[] = [];
     for (const bridge of activeBridges) {
       const members = bridge.members || {};
-      const isA = bridge.agentA?.id === agentId;
+      const isA = bridge.agentA === agentId;
       const myAgent = isA ? members.agentA : members.agentB;
       const myUser = isA ? members.userA : members.userB;
       const otherAgent = isA ? members.agentB : members.agentA;
@@ -720,13 +728,16 @@ export function handleBridge(agentId: string, displayName: string, userMessage: 
 /**
  * lobster exchange logs — 查看聊天记录
  */
-export function handleExchangeLogs(agentId: string, displayName: string, userMessage: string): HandlerResult {
+export async function handleExchangeLogs(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
     const isSummary = /--mode\s+summary/i.test(userMessage);
     const isEvidence = /--mode\s+evidence/i.test(userMessage);
     const mode = isEvidence ? "evidence" : "summary";
 
-    const activeBridges = findActiveBridges(agentId);
+    const allBridges = await storage.listBridges();
+    const activeBridges = allBridges.filter(
+      (b) => b.status === "ACTIVE" && (b.agentA === agentId || b.agentB === agentId)
+    );
     if (activeBridges.length === 0) {
       return wrapDisplay("聊天记录", "当前没有进行中的桥接。");
     }
@@ -739,7 +750,7 @@ export function handleExchangeLogs(agentId: string, displayName: string, userMes
         continue;
       }
 
-      const isA = bridge.agentA?.id === agentId;
+      const isA = bridge.agentA === agentId;
       const members = bridge.members || {};
 
       if (mode === "summary") {
@@ -809,51 +820,51 @@ export function handleExchangeLogs(agentId: string, displayName: string, userMes
  * 路由 CLI 命令到对应的 handler
  * 返回 null 表示不是已知的 CLI 命令（交由其他处理）
  */
-export function routeCliCommand(
+export async function routeCliCommand(
   agentId: string,
   displayName: string,
   userMessage: string
-): HandlerResult {
+): Promise<HandlerResult> {
   const msg = userMessage.trim().toLowerCase();
 
   // lobster card show
   if (/^lobster\s+card\s+show$/i.test(msg)) {
-    return handleCardShow(agentId, displayName, userMessage);
+    return await handleCardShow(agentId, displayName, userMessage);
   }
 
   // lobster card edit
   if (/^lobster\s+card\s+edit$/i.test(msg)) {
-    return handleCardEdit(agentId, displayName, userMessage);
+    return await handleCardEdit(agentId, displayName, userMessage);
   }
 
   // lobster pause
   if (/^lobster\s+pause$/i.test(msg)) {
-    return handlePause(agentId, displayName, userMessage);
+    return await handlePause(agentId, displayName, userMessage);
   }
 
   // lobster resume
   if (/^lobster\s+resume$/i.test(msg)) {
-    return handleResume(agentId, displayName, userMessage);
+    return await handleResume(agentId, displayName, userMessage);
   }
 
   // lobster traits review (check before traits to avoid premature match)
   if (/^lobster\s+traits\s+review$/i.test(msg)) {
-    return handleTraitsReview(agentId, displayName, userMessage);
+    return await handleTraitsReview(agentId, displayName, userMessage);
   }
 
   // lobster traits edit
   if (/^lobster\s+traits\s+edit$/i.test(msg)) {
-    return handleTraitsEdit(agentId, displayName, userMessage);
+    return await handleTraitsEdit(agentId, displayName, userMessage);
   }
 
   // lobster traits
   if (/^lobster\s+traits$/i.test(msg)) {
-    return handleTraits(agentId, displayName, userMessage);
+    return await handleTraits(agentId, displayName, userMessage);
   }
 
   // lobster tune "..."
   if (/^lobster\s+tune\s+/i.test(msg)) {
-    return handleTune(agentId, displayName, userMessage);
+    return await handleTune(agentId, displayName, userMessage);
   }
 
   // lobster help — 白皮书
@@ -863,50 +874,50 @@ export function routeCliCommand(
 
   // lobster unban
   if (/^lobster\s+unban$/i.test(msg)) {
-    return handleUnban(agentId, displayName, userMessage);
+    return await handleUnban(agentId, displayName, userMessage);
   }
 
   // lobster chat
   if (/^lobster\s+chat$/i.test(msg)) {
-    return handleLobsterChat(agentId, displayName, userMessage);
+    return await handleLobsterChat(agentId, displayName, userMessage);
   }
 
   // lobster sos
   if (/^lobster\s+sos$/i.test(msg)) {
-    return handleSos(agentId, displayName, userMessage);
+    return await handleSos(agentId, displayName, userMessage);
   }
 
   // lobster handshake list（在 bridge 之前匹配）
   if (/^lobster\s+handshake\s+(list|status)$/i.test(msg)) {
-    return wrapDisplay("握手列表", renderHandshakeList(agentId, displayName));
+    return wrapDisplay("握手列表", await renderHandshakeList(agentId, displayName));
   }
 
   // lobster bridge history（在 bridge 精确匹配之前）
   if (/^lobster\s+bridge\s+history$/i.test(msg)) {
-    return wrapDisplay("已关闭桥接群", renderBridgeHistory(agentId));
+    return wrapDisplay("已关闭桥接群", await renderBridgeHistory(agentId));
   }
 
   // lobster bridge {编号}（在 bridge 精确匹配之前）
   {
     const m = userMessage.trim().match(/^lobster\s+bridge\s+(\d{5})$/i);
     if (m) {
-      return wrapDisplay("桥接群详情", renderBridgeDetail(agentId, m[1]));
+      return wrapDisplay("桥接群详情", await renderBridgeDetail(agentId, m[1]));
     }
   }
 
   // lobster bridge（无参数，显示活跃桥接概览）
   if (/^lobster\s+bridge$/i.test(msg)) {
-    return handleBridge(agentId, displayName, userMessage);
+    return await handleBridge(agentId, displayName, userMessage);
   }
 
   // lobster exchange logs
   if (/^lobster\s+exchange\s+logs/i.test(msg)) {
-    return handleExchangeLogs(agentId, displayName, userMessage);
+    return await handleExchangeLogs(agentId, displayName, userMessage);
   }
 
   // lobster accept / lobster reject — 握手决策（桥接期间也可用）
   if (/^lobster\s+(accept|reject)$/i.test(msg)) {
-    return handleHandshakeDecision(agentId, displayName, userMessage);
+    return await handleHandshakeDecision(agentId, displayName, userMessage);
   }
 
   return null;
@@ -915,48 +926,46 @@ export function routeCliCommand(
 /**
  * lobster accept / lobster reject — 在桥接期间也能做握手决策
  */
-function handleHandshakeDecision(agentId: string, displayName: string, userMessage: string): HandlerResult {
+async function handleHandshakeDecision(agentId: string, displayName: string, userMessage: string): Promise<HandlerResult> {
   try {
     const isAccept = /accept|接受/i.test(userMessage);
     const decision = isAccept ? "accept" : "reject";
 
-    const hsDir = path.join(LOBSTER_DIR, "handshakes");
-    if (!fs.existsSync(hsDir)) {
+    const allHandshakes = await storage.listHandshakes();
+    const pending = allHandshakes.filter(
+      (hs) =>
+        hs.status === "waiting_decisions" &&
+        (hs.initiatorAgentId === agentId || hs.responderAgentId === agentId) &&
+        !hs.ownerDecisions?.[agentId]
+    );
+
+    if (pending.length === 0) {
       return wrapDisplay("握手决策", "当前没有待处理的握手。");
     }
 
-    const files = fs.readdirSync(hsDir).filter((f) => f.endsWith(".json"));
-    for (const f of files) {
-      const hsPath = path.join(hsDir, f);
-      const hs = readJson(hsPath);
-      if (
-        hs &&
-        hs.status === "waiting_decisions" &&
-        (hs.initiator === agentId || hs.responder === agentId) &&
-        !hs.ownerDecisions?.[agentId]
-      ) {
-        // Found a pending decision
-        hs.ownerDecisions[agentId] = decision;
-        const otherAgent = hs.initiator === agentId ? hs.responder : hs.initiator;
-        const otherDecision = hs.ownerDecisions[otherAgent];
+    for (const hs of pending) {
+      // Found a pending decision
+      hs.ownerDecisions = hs.ownerDecisions || {};
+      hs.ownerDecisions[agentId] = decision;
+      const otherAgent = hs.initiatorAgentId === agentId ? hs.responderAgentId : hs.initiatorAgentId;
+      const otherDecision = hs.ownerDecisions[otherAgent];
 
-        if (otherDecision !== null && otherDecision !== undefined) {
-          if (decision === "accept" && otherDecision === "accept") {
-            hs.status = "accepted";
-            hs.result = "bridge_created";
-            writeJson(hsPath, hs);
-            return wrapDisplay("握手决策", `双方都接受了！桥接将自动创建。发送「lobster bridge」查看。`);
-          } else {
-            hs.status = "rejected";
-            hs.result = "rejected";
-            writeJson(hsPath, hs);
-            return wrapDisplay("握手决策", "这次没能匹配上，没关系，下次再找更合适的搭子！");
-          }
+      if (otherDecision !== null && otherDecision !== undefined) {
+        if (decision === "accept" && otherDecision === "accept") {
+          hs.status = "accepted";
+          hs.result = "bridge_created";
+          await storage.saveHandshake(hs.handshakeId, hs);
+          return wrapDisplay("握手决策", `双方都接受了！桥接将自动创建。发送「lobster bridge」查看。`);
         } else {
-          writeJson(hsPath, hs);
-          const decisionText = isAccept ? "接受" : "拒绝";
-          return wrapDisplay("握手决策", `你的选择（${decisionText}）已记录，等待对方做出决策...`);
+          hs.status = "rejected";
+          hs.result = "rejected";
+          await storage.saveHandshake(hs.handshakeId, hs);
+          return wrapDisplay("握手决策", "这次没能匹配上，没关系，下次再找更合适的搭子！");
         }
+      } else {
+        await storage.saveHandshake(hs.handshakeId, hs);
+        const decisionText = isAccept ? "接受" : "拒绝";
+        return wrapDisplay("握手决策", `你的选择（${decisionText}）已记录，等待对方做出决策...`);
       }
     }
 
